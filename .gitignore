@@ -1,0 +1,27 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.nupkg
+AppPackages/
+BundleArtifacts/
+TestResults/
+target/
+
+# Build artifacts
+artifacts/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# Build folders
+bin/
+obj/
+Debug/
+Release/
+x64/
+x86/
+arm64/

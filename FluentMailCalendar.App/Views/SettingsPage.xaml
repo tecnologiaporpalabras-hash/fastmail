@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="FluentMailCalendar.Views.SettingsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Loaded="Page_Loaded">
+    <ScrollViewer Background="{ThemeResource AppCardBackgroundBrush}">
+        <StackPanel Padding="28" Spacing="20" MaxWidth="760">
+            <TextBlock Text="Configuración" Style="{StaticResource TitleTextBlockStyle}" />
+            <TextBlock Text="Preferencias sencillas para una experiencia segura y familiar." Foreground="{ThemeResource AppMutedTextBrush}" />
+
+            <Border Background="{ThemeResource AppPanelBackgroundBrush}" CornerRadius="8" BorderBrush="{ThemeResource AppBorderBrush}" BorderThickness="1" Padding="18">
+                <StackPanel Spacing="14">
+                    <TextBlock Text="Aspecto" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <ComboBox
+                        Header="Tema"
+                        ItemsSource="{x:Bind ViewModel.ThemeOptions}"
+                        SelectedItem="{x:Bind ViewModel.SelectedTheme, Mode=TwoWay}"
+                        Width="280" />
+                </StackPanel>
+            </Border>
+
+            <Border Background="{ThemeResource AppPanelBackgroundBrush}" CornerRadius="8" BorderBrush="{ThemeResource AppBorderBrush}" BorderThickness="1" Padding="18">
+                <StackPanel Spacing="14">
+                    <TextBlock Text="Seguridad" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <ToggleSwitch
+                        Header="Bloquear imágenes remotas"
+                        IsOn="{x:Bind ViewModel.BlockRemoteImages, Mode=TwoWay}" />
+                    <ToggleSwitch
+                        Header="Confirmar acciones destructivas"
+                        IsOn="{x:Bind ViewModel.ConfirmDestructiveActions, Mode=TwoWay}" />
+                    <Button Content="Usar valores recomendados" Command="{x:Bind ViewModel.UseSimpleDefaultsCommand}" />
+                </StackPanel>
+            </Border>
+
+            <Border Background="{ThemeResource AppPanelBackgroundBrush}" CornerRadius="8" BorderBrush="{ThemeResource AppBorderBrush}" BorderThickness="1" Padding="18">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="Cuentas" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock Text="Microsoft Graph está preparado como capa de servicios. El inicio OAuth real se añadirá en la siguiente iteración." TextWrapping="WrapWholeWords" Foreground="{ThemeResource AppMutedTextBrush}" />
+                    <Button Content="Conectar cuenta Microsoft" IsEnabled="False" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

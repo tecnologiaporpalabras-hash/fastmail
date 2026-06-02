@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<UserControl
+    x:Class="FluentMailCalendar.Controls.EmptyStateControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12" MaxWidth="360">
+        <FontIcon Glyph="&#xE8A5;" FontSize="36" Foreground="{ThemeResource AppMutedTextBrush}" />
+        <TextBlock Text="{x:Bind Title, Mode=OneWay}" Style="{StaticResource SubtitleTextBlockStyle}" TextAlignment="Center" />
+        <TextBlock Text="{x:Bind Message, Mode=OneWay}" TextWrapping="WrapWholeWords" TextAlignment="Center" Foreground="{ThemeResource AppMutedTextBrush}" />
+    </StackPanel>
+</UserControl>

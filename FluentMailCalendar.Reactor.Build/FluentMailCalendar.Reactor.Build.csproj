@@ -1,0 +1,92 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <IsPackable>false</IsPackable>
+    <Platforms>x64;ARM64;Any CPU</Platforms>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+    <CargoTarget Condition="'$(Platform)' == 'x64'">x86_64-pc-windows-msvc</CargoTarget>
+    <CargoTarget Condition="'$(Platform)' == 'ARM64'">aarch64-pc-windows-msvc</CargoTarget>
+    <CargoTarget Condition="'$(Platform)' == 'Any CPU'">x86_64-pc-windows-msvc</CargoTarget>
+    <CargoTarget Condition="'$(CargoTarget)' == ''">x86_64-pc-windows-msvc</CargoTarget>
+    <CargoProfile Condition="'$(Configuration)' == 'Release'">release</CargoProfile>
+    <CargoProfile Condition="'$(CargoProfile)' == ''">debug</CargoProfile>
+    <CargoReleaseFlag Condition="'$(Configuration)' == 'Release'">--release</CargoReleaseFlag>
+    <WindowsRsRoot>C:\tmp\windows-rs-reactor</WindowsRsRoot>
+    <ReactorProjectDir>$(MSBuildThisFileDirectory)..\FluentMailCalendar.Reactor\</ReactorProjectDir>
+    <ReactorOutputDir>$(ReactorProjectDir)target\$(CargoTarget)\$(CargoProfile)\</ReactorOutputDir>
+    <ReactorArtifactsDir>$(MSBuildThisFileDirectory)..\artifacts\FluentMailCalendar.Reactor\$(Configuration)\$(Platform)\</ReactorArtifactsDir>
+    <ReactorDeployDir>$(LOCALAPPDATA)\Programs\FluentMailCalendarReactor\$(Configuration)\$(Platform)\</ReactorDeployDir>
+    <IsPublishable>true</IsPublishable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectCapability Include="Deploy" />
+    <ProjectCapability Include="Publish" />
+    <None Include="..\FluentMailCalendar.Reactor\Cargo.toml" Link="Reactor\Cargo.toml" />
+    <None Include="..\FluentMailCalendar.Reactor\Cargo.lock" Link="Reactor\Cargo.lock" />
+    <None Include="..\FluentMailCalendar.Reactor\README.md" Link="Reactor\README.md" />
+    <None Include="..\FluentMailCalendar.Reactor\ARCHITECTURE.md" Link="Reactor\ARCHITECTURE.md" />
+    <None Include="..\FluentMailCalendar.Reactor\.cargo\config.toml" Link="Reactor\.cargo\config.toml" />
+    <None Include="..\FluentMailCalendar.Reactor\src\**\*.rs" Link="Reactor\src\%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="..\README.md" Link="README.md" />
+  </ItemGroup>
+
+  <Target Name="CheckLocalTooling" BeforeTargets="BuildReactor">
+    <Exec Command="cargo --version" ConsoleToMSBuild="true" IgnoreExitCode="true">
+      <Output TaskParameter="ExitCode" PropertyName="CargoExitCode" />
+    </Exec>
+    <Error Condition="'$(CargoExitCode)' != '0'" Text="No se encontro Cargo. Instala Rust con rustup y abre Visual Studio de nuevo." />
+    <Exec Command="git --version" ConsoleToMSBuild="true" IgnoreExitCode="true">
+      <Output TaskParameter="ExitCode" PropertyName="GitExitCode" />
+    </Exec>
+    <Error Condition="'$(GitExitCode)' != '0' And !Exists('$(WindowsRsRoot)\crates\libs\reactor\Cargo.toml')" Text="No se encontro Git y Windows Reactor no esta clonado en $(WindowsRsRoot)." />
+  </Target>
+
+  <Target Name="EnsureWindowsReactorSource" BeforeTargets="BuildReactor">
+    <Message Importance="high" Text="Checking Windows Reactor source at $(WindowsRsRoot)" />
+    <Exec Condition="!Exists('$(WindowsRsRoot)\crates\libs\reactor\Cargo.toml')" Command="git clone --depth 1 https://github.com/microsoft/windows-rs.git &quot;$(WindowsRsRoot)&quot;" />
+  </Target>
+
+  <Target Name="BuildReactor" BeforeTargets="Build">
+    <Message Importance="high" Text="Building Fluent Mail &amp; Calendar Reactor for $(CargoTarget) ($(Configuration))" />
+    <Exec WorkingDirectory="$(ReactorProjectDir)" Command="cargo build --target $(CargoTarget) $(CargoReleaseFlag)" />
+  </Target>
+
+  <Target Name="StageReactorPackage" AfterTargets="Build">
+    <ItemGroup>
+      <ReactorRuntimeFiles Include="$(ReactorOutputDir)fluent-mail-calendar-reactor.exe" />
+      <ReactorRuntimeFiles Include="$(ReactorOutputDir)resources.pri" />
+      <ReactorRuntimeFiles Include="$(ReactorOutputDir)Microsoft.WindowsAppRuntime.Bootstrap.dll" />
+    </ItemGroup>
+    <MakeDir Directories="$(ReactorArtifactsDir)" />
+    <Copy SourceFiles="@(ReactorRuntimeFiles)" DestinationFolder="$(ReactorArtifactsDir)" SkipUnchangedFiles="true" />
+    <Message Importance="high" Text="Reactor package staged at $(ReactorArtifactsDir)" />
+  </Target>
+
+  <Target Name="RunReactor" DependsOnTargets="Build">
+    <Exec WorkingDirectory="$(ReactorArtifactsDir)" Command="&quot;$(ReactorArtifactsDir)fluent-mail-calendar-reactor.exe&quot;" />
+  </Target>
+
+  <Target Name="Deploy" DependsOnTargets="Build">
+    <MakeDir Directories="$(ReactorDeployDir)" />
+    <ItemGroup>
+      <ReactorDeployFiles Include="$(ReactorArtifactsDir)**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ReactorDeployFiles)" DestinationFolder="$(ReactorDeployDir)" SkipUnchangedFiles="true" />
+    <Message Importance="high" Text="Fluent Mail Reactor deployed to $(ReactorDeployDir)" />
+  </Target>
+
+  <Target Name="PublishReactorPackage" AfterTargets="Publish">
+    <ItemGroup>
+      <ReactorPublishFiles Include="$(ReactorArtifactsDir)**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ReactorPublishFiles)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Message Importance="high" Text="Publish complete. Run $(PublishDir)fluent-mail-calendar-reactor.exe" />
+  </Target>
+
+  <Target Name="CleanReactor" AfterTargets="Clean">
+    <Exec WorkingDirectory="$(ReactorProjectDir)" Command="cargo clean" />
+    <RemoveDir Directories="$(MSBuildThisFileDirectory)..\artifacts\FluentMailCalendar.Reactor" />
+  </Target>
+</Project>

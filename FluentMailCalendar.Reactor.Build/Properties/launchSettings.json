@@ -1,0 +1,14 @@
+{
+  "profiles": {
+    "Fluent Mail Reactor (x64)": {
+      "commandName": "Executable",
+      "executablePath": "..\\artifacts\\FluentMailCalendar.Reactor\\Debug\\x64\\fluent-mail-calendar-reactor.exe",
+      "workingDirectory": "..\\artifacts\\FluentMailCalendar.Reactor\\Debug\\x64"
+    },
+    "Fluent Mail Reactor (ARM64)": {
+      "commandName": "Executable",
+      "executablePath": "..\\artifacts\\FluentMailCalendar.Reactor\\Debug\\ARM64\\fluent-mail-calendar-reactor.exe",
+      "workingDirectory": "..\\artifacts\\FluentMailCalendar.Reactor\\Debug\\ARM64"
+    }
+  }
+}

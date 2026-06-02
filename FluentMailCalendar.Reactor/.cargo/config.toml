@@ -1,0 +1,2 @@
+[env]
+CARGO_WORKSPACE_DIR = { value = "C:/tmp/windows-rs-reactor", force = true }

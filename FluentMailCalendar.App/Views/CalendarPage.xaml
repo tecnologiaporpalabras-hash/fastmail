@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="FluentMailCalendar.Views.CalendarPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:FluentMailCalendar.Controls"
+    xmlns:models="using:FluentMailCalendar.Models"
+    xmlns:viewModels="using:FluentMailCalendar.ViewModels"
+    Loaded="Page_Loaded">
+    <Grid Padding="20" ColumnSpacing="20" Background="{ThemeResource AppCardBackgroundBrush}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="320" />
+        </Grid.ColumnDefinitions>
+
+        <Border Background="{ThemeResource AppPanelBackgroundBrush}" CornerRadius="8" BorderBrush="{ThemeResource AppBorderBrush}" BorderThickness="1" Padding="16">
+            <Grid RowSpacing="14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{x:Bind ViewModel.MonthTitle, Mode=OneWay}" Style="{StaticResource TitleTextBlockStyle}" VerticalAlignment="Center" />
+                    <ComboBox
+                        Grid.Column="2"
+                        ItemsSource="{x:Bind ViewModel.ViewModes}"
+                        SelectedItem="{x:Bind ViewModel.ViewMode, Mode=TwoWay}"
+                        MinWidth="120" />
+                    <Button Grid.Column="3" Content="Hoy" Command="{x:Bind ViewModel.TodayCommand}" />
+                    <Button Grid.Column="4" Command="{x:Bind ViewModel.CreateQuickEventCommand}" Style="{StaticResource AccentButtonStyle}">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE710;" FontSize="14" />
+                            <TextBlock Text="Evento" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <Grid Grid.Row="1" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Button Command="{x:Bind ViewModel.PreviousPeriodCommand}" AutomationProperties.Name="Mes anterior">
+                        <FontIcon Glyph="&#xE72B;" />
+                    </Button>
+                    <Button Grid.Column="1" Command="{x:Bind ViewModel.NextPeriodCommand}" AutomationProperties.Name="Mes siguiente">
+                        <FontIcon Glyph="&#xE72A;" />
+                    </Button>
+                    <TextBlock Grid.Column="2" Text="{x:Bind ViewModel.StatusText, Mode=OneWay}" Foreground="{ThemeResource AppMutedTextBrush}" VerticalAlignment="Center" />
+                </Grid>
+
+                <Grid Grid.Row="2">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition />
+                        <ColumnDefinition />
+                        <ColumnDefinition />
+                        <ColumnDefinition />
+                        <ColumnDefinition />
+                        <ColumnDefinition />
+                        <ColumnDefinition />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Dom" Foreground="{ThemeResource AppMutedTextBrush}" />
+                    <TextBlock Grid.Column="1" Text="Lun" Foreground="{ThemeResource AppMutedTextBrush}" />
+                    <TextBlock Grid.Column="2" Text="Mar" Foreground="{ThemeResource AppMutedTextBrush}" />
+                    <TextBlock Grid.Column="3" Text="Mié" Foreground="{ThemeResource AppMutedTextBrush}" />
+                    <TextBlock Grid.Column="4" Text="Jue" Foreground="{ThemeResource AppMutedTextBrush}" />
+                    <TextBlock Grid.Column="5" Text="Vie" Foreground="{ThemeResource AppMutedTextBrush}" />
+                    <TextBlock Grid.Column="6" Text="Sáb" Foreground="{ThemeResource AppMutedTextBrush}" />
+                </Grid>
+
+                <Grid Grid.Row="3">
+                    <GridView
+                        ItemsSource="{x:Bind ViewModel.MonthDays, Mode=OneWay}"
+                        SelectionMode="None"
+                        IsItemClickEnabled="False"
+                        Visibility="{Binding LoadState, Converter={StaticResource LoadStateToVisibilityConverter}, ConverterParameter=Loaded}">
+                        <GridView.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <ItemsWrapGrid Orientation="Horizontal" MaximumRowsOrColumns="7" />
+                            </ItemsPanelTemplate>
+                        </GridView.ItemsPanel>
+                        <GridView.ItemTemplate>
+                            <DataTemplate x:DataType="viewModels:CalendarDayItem">
+                                <controls:CalendarDayCellControl Day="{x:Bind}" Width="128" />
+                            </DataTemplate>
+                        </GridView.ItemTemplate>
+                    </GridView>
+                    <controls:LoadingStateControl Message="Cargando calendario..." Visibility="{Binding LoadState, Converter={StaticResource LoadStateToVisibilityConverter}, ConverterParameter=Loading}" />
+                    <controls:ErrorStateControl Message="No se pudieron cargar los eventos." Visibility="{Binding LoadState, Converter={StaticResource LoadStateToVisibilityConverter}, ConverterParameter=Error}" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <StackPanel Grid.Column="1" Spacing="14">
+            <TextBlock Text="Agenda" Style="{StaticResource SubtitleTextBlockStyle}" />
+            <ItemsControl ItemsSource="{x:Bind ViewModel.AgendaEvents, Mode=OneWay}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="models:CalendarEvent">
+                        <controls:EventCardControl Event="{x:Bind}" Margin="0,0,0,10" />
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <controls:EmptyStateControl
+                Title="Agenda tranquila"
+                Message="No tienes más eventos próximos."
+                Visibility="{x:Bind ViewModel.SelectedEvent, Mode=OneWay, Converter={StaticResource NullToVisibilityConverter}}" />
+        </StackPanel>
+    </Grid>
+</Page>

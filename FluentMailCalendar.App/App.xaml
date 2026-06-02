@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Application
+    x:Class="FluentMailCalendar.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:converters="using:FluentMailCalendar.Converters"
+    xmlns:local="using:FluentMailCalendar">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+                <!-- Other merged dictionaries here -->
+            </ResourceDictionary.MergedDictionaries>
+            <converters:LoadStateToVisibilityConverter x:Key="LoadStateToVisibilityConverter" />
+            <converters:NullToVisibilityConverter x:Key="NullToVisibilityConverter" />
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="AppCardBackgroundBrush" Color="#F9F9FB" />
+                    <SolidColorBrush x:Key="AppPanelBackgroundBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="AppBorderBrush" Color="#19000000" />
+                    <SolidColorBrush x:Key="AppMutedTextBrush" Color="#6B6F76" />
+                    <SolidColorBrush x:Key="AppUnreadBrush" Color="#005FB8" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="AppCardBackgroundBrush" Color="#2C2C2C" />
+                    <SolidColorBrush x:Key="AppPanelBackgroundBrush" Color="#202020" />
+                    <SolidColorBrush x:Key="AppBorderBrush" Color="#22FFFFFF" />
+                    <SolidColorBrush x:Key="AppMutedTextBrush" Color="#A7AAB0" />
+                    <SolidColorBrush x:Key="AppUnreadBrush" Color="#60CDFF" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

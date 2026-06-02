@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<UserControl
+    x:Class="FluentMailCalendar.Controls.MessageListItemControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid
+        MinHeight="86"
+        Padding="12,10"
+        ColumnSpacing="10"
+        AutomationProperties.Name="{x:Bind AutomationName, Mode=OneWay}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="12" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+
+        <Ellipse
+            Width="8"
+            Height="8"
+            Fill="{ThemeResource AppUnreadBrush}"
+            Visibility="{x:Bind UnreadVisibility, Mode=OneWay}"
+            VerticalAlignment="Top"
+            Margin="0,8,0,0" />
+
+        <StackPanel Grid.Column="1" Spacing="3">
+            <TextBlock
+                Text="{x:Bind SenderText, Mode=OneWay}"
+                FontWeight="{x:Bind SenderWeight, Mode=OneWay}"
+                TextTrimming="CharacterEllipsis" />
+            <TextBlock
+                Text="{x:Bind SubjectText, Mode=OneWay}"
+                FontWeight="{x:Bind SubjectWeight, Mode=OneWay}"
+                TextTrimming="CharacterEllipsis" />
+            <TextBlock
+                Text="{x:Bind PreviewText, Mode=OneWay}"
+                Foreground="{ThemeResource AppMutedTextBrush}"
+                MaxLines="2"
+                TextTrimming="CharacterEllipsis" />
+            <TextBlock
+                Text="{x:Bind CategoryText, Mode=OneWay}"
+                Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                FontSize="12" />
+        </StackPanel>
+
+        <StackPanel Grid.Column="2" Spacing="8" HorizontalAlignment="Right">
+            <TextBlock
+                Text="{x:Bind ReceivedText, Mode=OneWay}"
+                Foreground="{ThemeResource AppMutedTextBrush}"
+                FontSize="12" />
+            <FontIcon
+                Glyph="&#xE723;"
+                FontSize="14"
+                Visibility="{x:Bind AttachmentVisibility, Mode=OneWay}" />
+        </StackPanel>
+    </Grid>
+</UserControl>

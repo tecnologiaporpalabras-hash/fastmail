@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<UserControl
+    x:Class="FluentMailCalendar.Controls.MailReaderControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid Padding="24" RowSpacing="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <TextBlock
+            Text="{x:Bind SubjectText, Mode=OneWay}"
+            Style="{StaticResource TitleTextBlockStyle}"
+            TextWrapping="Wrap" />
+
+        <StackPanel Grid.Row="1" Spacing="2">
+            <TextBlock Text="{x:Bind FromText, Mode=OneWay}" FontWeight="SemiBold" />
+            <TextBlock Text="{x:Bind DateText, Mode=OneWay}" Foreground="{ThemeResource AppMutedTextBrush}" />
+        </StackPanel>
+
+        <CommandBar Grid.Row="2" DefaultLabelPosition="Right" IsOpen="False">
+            <AppBarButton Label="Responder" Icon="Reply" />
+            <AppBarButton Label="Reenviar" Icon="Forward" />
+            <AppBarButton Label="Archivar" Icon="Archive" />
+            <AppBarButton Label="Eliminar" Icon="Delete" />
+            <AppBarButton Label="Leído" Icon="Accept" />
+        </CommandBar>
+
+        <ScrollViewer Grid.Row="3">
+            <StackPanel Spacing="16">
+                <InfoBar
+                    Severity="Informational"
+                    IsOpen="True"
+                    Title="Vista segura"
+                    Message="Las imágenes remotas están bloqueadas por defecto hasta conectar un proveedor real." />
+                <TextBlock
+                    Text="{x:Bind BodyText, Mode=OneWay}"
+                    TextWrapping="WrapWholeWords"
+                    FontSize="15"
+                    LineHeight="22" />
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

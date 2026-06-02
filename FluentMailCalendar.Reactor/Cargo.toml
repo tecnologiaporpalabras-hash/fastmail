@@ -1,0 +1,17 @@
+[package]
+name = "fluent-mail-calendar-reactor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+dirs = "6.0.0"
+imap = "2.4.1"
+lettre = "0.11.22"
+native-tls = "0.2.14"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+ureq = { version = "3.3.0", default-features = false, features = ["json", "native-tls", "gzip"] }
+windows-reactor = { path = "C:/tmp/windows-rs-reactor/crates/libs/reactor" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

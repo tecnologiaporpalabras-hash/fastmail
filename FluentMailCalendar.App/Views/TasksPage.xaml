@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="FluentMailCalendar.Views.TasksPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:FluentMailCalendar.Controls">
+    <Grid Background="{ThemeResource AppCardBackgroundBrush}">
+        <controls:EmptyStateControl Title="{x:Bind ViewModel.Title, Mode=OneWay}" Message="{x:Bind ViewModel.Message, Mode=OneWay}" />
+    </Grid>
+</Page>

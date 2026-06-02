@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "FluentMailCalendar.App (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "FluentMailCalendar.App (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}
