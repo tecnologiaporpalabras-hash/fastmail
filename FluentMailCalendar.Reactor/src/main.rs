@@ -2021,6 +2021,40 @@ fn attachment_glyph(name: &str) -> &'static str {
 }
 
 /// Hijo vacio de la tarjeta que, al montarse, hace arrastrable a su padre (ver `native.rs`).
+#[derive(Clone, PartialEq)]
+struct WheelScroll;
+
+impl CustomElement for WheelScroll {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "WheelScroll"
+    }
+
+    fn eq_dyn(&self, other: &dyn CustomElement) -> bool {
+        other.as_any().is::<WheelScroll>()
+    }
+
+    fn clone_dyn(&self) -> Box<dyn CustomElement> {
+        Box::new(self.clone())
+    }
+
+    fn mount(&self, backend: &mut dyn Backend) -> ControlId {
+        let id = backend.create(ControlKind::Grid);
+        if let Some(element) = backend.get_native_element(id) {
+            native::defer_on_parent(element, native::OnParent::WheelScroll);
+            if let Some(marshaller) = native::ui_marshaller() {
+                apply_swipe_modes_later(marshaller);
+            }
+        }
+        id
+    }
+
+    fn update(&self, _previous: &dyn CustomElement, _id: ControlId, _backend: &mut dyn Backend) {}
+}
+
 #[derive(Clone)]
 struct DragSource(native::DragPayload);
 
@@ -2408,7 +2442,9 @@ fn tab_header(label: &str, active: bool, on_tap: impl Fn() + 'static) -> Element
 }
 
 /// Banda de herramientas de una cinta: tarjeta redondeada que se desplaza si la ventana es estrecha.
-fn ribbon_band(tools: Vec<Element>) -> Border {
+fn ribbon_band(mut tools: Vec<Element>) -> Border {
+    // Marca invisible: engancha la rueda del raton a la banda (ver `native::wheel_to_horizontal`).
+    tools.push(Element::Custom(CustomElementHandle::new(WheelScroll)));
     border(
         scroll_viewer(hstack(tools).spacing(2.0).padding(Thickness::xy(6.0, 4.0)))
             // Sin barra visible: con la ventana estrecha se sigue desplazando con la rueda o el dedo.
@@ -4255,22 +4291,58 @@ fn build_label() -> String {
 }
 
 fn settings_view(state: &AppState) -> Element {
-    scroll_viewer(
-        vstack((
-            title("Configuración"),
-            notice_bar(&state.settings_notice),
+    use store::SettingsSection;
+    let section = state.settings_section;
+    let nav: Vec<Element> = SettingsSection::ALL
+        .into_iter()
+        .map(|item| {
+            let selected = item == section;
+            let item_border = border(
+                grid((
+                    // Raya de color a la izquierda de la seccion abierta, como en Windows.
+                    border(Element::Empty)
+                        .width(3.0)
+                        .height(16.0)
+                        .corner_radius(2.0)
+                        .background(if selected { selection_color(state) } else { Color::transparent() })
+                        .vertical_alignment(VerticalAlignment::Center),
+                    hstack((glyph(item.glyph(), 16.0), text_block(item.label())))
+                        .spacing(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(1),
+                ))
+                .columns([GridLength::Pixel(11.0), GridLength::Star(1.0)]),
+            )
+            .height(38.0)
+            .padding(Thickness { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 })
+            .corner_radius(6.0);
+            let item_border = if selected {
+                item_border.background(ThemeRef::SubtleFill)
+            } else {
+                item_border.background(Color::transparent())
+            };
+            item_border
+            .tooltip(item.label())
+            .on_tapped(move || store::set_settings_section(item))
+            // Los fondos del tema no se repintan solos: otra clave al cambiar de seleccion.
+            .with_key(format!("ajustes-seccion:{}:{selected}", item.label()))
+            .into()
+        })
+        .collect();
+    let content: Vec<Element> = match section {
+        SettingsSection::General => vec![
             ToggleSwitch::new(state.settings.background_sync)
                 .header("Buscar correo nuevo cada 5 minutos")
-                .on_toggled(store::set_background_sync),
+                .on_toggled(store::set_background_sync)
+                .into(),
             ToggleSwitch::new(state.settings.html_view)
                 .header("Mostrar y redactar correos en HTML (usa más memoria)")
-                .on_toggled(store::set_html_view),
+                .on_toggled(store::set_html_view)
+                .into(),
             ToggleSwitch::new(state.settings.spellcheck)
                 .header("Revisar la ortografía al redactar (usa los idiomas instalados en Windows)")
-                .on_toggled(store::set_spellcheck),
-            ToggleSwitch::new(state.settings.gravatar_photos)
-                .header("Buscar en Gravatar las fotos de quien no está en tus contactos (envía a Gravatar una huella, o hash, de su dirección)")
-                .on_toggled(store::set_gravatar_photos),
+                .on_toggled(store::set_spellcheck)
+                .into(),
             card(
                 vstack((
                     text_block("Avisos").semibold(),
@@ -4289,18 +4361,10 @@ fn settings_view(state: &AppState) -> Element {
                         .wrap(),
                 ))
                 .spacing(8.0),
-            ),
-            vstack((selection_color_card(state), swipe_card(state), undo_send_picker(state), auto_reply_card(state), rules_card(state), smart_views::settings_card(state), ai_views::settings_card(state), ai_views::npu_diagnostics_card(state)))
-                .spacing(14.0),
-            card(
-                vstack((
-                    text_block("Privacidad").semibold(),
-                    text_block("Nunca se ejecuta el código de un correo. Las imágenes remotas, que permiten saber si has abierto un mensaje, solo se cargan si pulsas Mostrar imágenes en ese mensaje.")
-                        .foreground(ThemeRef::SecondaryText)
-                        .wrap(),
-                ))
-                .spacing(6.0),
-            ),
+            )
+            .into(),
+            selection_color_card(state),
+            swipe_card(state),
             card(
                 vstack((
                     text_block("Atajos de teclado").semibold(),
@@ -4309,7 +4373,35 @@ fn settings_view(state: &AppState) -> Element {
                         .wrap(),
                 ))
                 .spacing(6.0),
-            ),
+            )
+            .into(),
+        ],
+        SettingsSection::Sending => vec![
+            undo_send_picker(state),
+            auto_reply_card(state),
+            text_block("Las firmas y las plantillas están en su propia página (el lápiz de la barra lateral).")
+                .foreground(ThemeRef::SecondaryText)
+                .wrap()
+                .into(),
+        ],
+        SettingsSection::Rules => vec![rules_card(state)],
+        SettingsSection::SmartInbox => vec![smart_views::settings_card(state)],
+        SettingsSection::Ai => vec![ai_views::settings_card(state), ai_views::npu_diagnostics_card(state)],
+        SettingsSection::Privacy => vec![
+            card(
+                vstack((
+                    text_block("Privacidad").semibold(),
+                    text_block("Nunca se ejecuta el código de un correo. Las imágenes remotas, que permiten saber si has abierto un mensaje, solo se cargan si pulsas Mostrar imágenes en ese mensaje.")
+                        .foreground(ThemeRef::SecondaryText)
+                        .wrap(),
+                ))
+                .spacing(6.0),
+            )
+            .into(),
+            ToggleSwitch::new(state.settings.gravatar_photos)
+                .header("Buscar en Gravatar las fotos de quien no está en tus contactos (envía a Gravatar una huella, o hash, de su dirección)")
+                .on_toggled(store::set_gravatar_photos)
+                .into(),
             card(
                 vstack((
                     text_block("Caché local").semibold(),
@@ -4321,7 +4413,8 @@ fn settings_view(state: &AppState) -> Element {
                         .on_click(store::clear_all_caches),
                 ))
                 .spacing(8.0),
-            ),
+            )
+            .into(),
             card(
                 vstack((
                     text_block("Datos y versión").semibold(),
@@ -4335,11 +4428,30 @@ fn settings_view(state: &AppState) -> Element {
                     button("Exportar configuración").on_click(store::export_settings),
                 ))
                 .spacing(6.0),
-            ),
-        ))
-        .spacing(14.0)
-        .padding(Thickness::uniform(24.0))
-        .max_width(760.0),
-    )
+            )
+            .into(),
+        ],
+    };
+    let mut page: Vec<Element> = vec![
+        text_block(section.label()).font_size(20.0).semibold().into(),
+        notice_bar(&state.settings_notice),
+    ];
+    page.extend(content);
+    grid((
+        vstack((title("Configuración"), vstack(nav).spacing(2.0)))
+            .spacing(12.0)
+            .padding(Thickness { left: 16.0, top: 24.0, right: 8.0, bottom: 24.0 }),
+        // Clave por seccion: al cambiar, el desplazamiento vuelve arriba.
+        scroll_viewer(
+            vstack(page)
+                .spacing(14.0)
+                .padding(Thickness { left: 16.0, top: 72.0, right: 24.0, bottom: 24.0 })
+                .max_width(760.0)
+                .horizontal_alignment(HorizontalAlignment::Left),
+        )
+        .grid_column(1)
+        .with_key(format!("ajustes:{}", section.label())),
+    ))
+    .columns([GridLength::Pixel(240.0), GridLength::Star(1.0)])
     .into()
 }

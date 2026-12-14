@@ -335,6 +335,8 @@ pub struct AppState {
     pub auto_reply_notice: Option<Notice>,
     /// Sube cada vez que se rechaza activarlas: redibuja el interruptor apagado.
     pub auto_reply_refused: u32,
+    /// Seccion abierta en Configuración.
+    pub settings_section: SettingsSection,
     /// Trabajar sin conexion: no se sincroniza ni se envia hasta desactivarlo. Solo esta sesion.
     pub offline: bool,
     pub help_dialog: Option<HelpDialog>,
@@ -3502,6 +3504,56 @@ fn new_account(provider: AccountProvider) -> MailAccount {
         provider,
         ..MailAccount::default()
     }
+}
+
+/// Secciones de Configuración, con su indice a la izquierda como en la Configuración de Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    General,
+    Sending,
+    Rules,
+    SmartInbox,
+    Ai,
+    Privacy,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 6] = [Self::General, Self::Sending, Self::Rules, Self::SmartInbox, Self::Ai, Self::Privacy];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Sending => "Envío y respuestas",
+            Self::Rules => "Reglas",
+            Self::SmartInbox => "Bandeja inteligente",
+            Self::Ai => "Inteligencia artificial",
+            Self::Privacy => "Privacidad y datos",
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::General => "\u{E713}",
+            Self::Sending => "\u{E724}",
+            Self::Rules => "\u{E71C}",
+            Self::SmartInbox => "\u{E734}",
+            Self::Ai => "\u{E945}",
+            Self::Privacy => "\u{E72E}",
+        }
+    }
+}
+
+pub fn set_settings_section(section: SettingsSection) {
+    if read(|state| state.settings_section != section) {
+        mutate(|state| state.settings_section = section);
+    }
+}
+
+/// Abre Configuración en esa seccion.
+pub fn open_settings(section: SettingsSection) {
+    set_settings_section(section);
+    set_page(AppPage::Settings);
 }
 
 pub fn set_page(page: AppPage) {

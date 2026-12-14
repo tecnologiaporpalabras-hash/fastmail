@@ -250,9 +250,8 @@ pub fn rule_from_message(account_id: &str, message_id: &str) {
     mutate(|state| {
         state.rule_form = RuleForm { account_id: account_id.to_string(), from: sender, action: 3, ..RuleForm::default() };
         state.rule_notice = Some(Notice::new(Severity::Info, "Revisa la regla y pulsa Añadir regla."));
-        state.settings_notice = Some(Notice::new(Severity::Info, "Completa la regla en la tarjeta Reglas, más abajo."));
     });
-    super::set_page(crate::model::AppPage::Settings);
+    super::open_settings(super::SettingsSection::Rules);
 }
 
 pub fn add_from_form() {

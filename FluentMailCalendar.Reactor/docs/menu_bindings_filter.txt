@@ -14,6 +14,10 @@ Microsoft::UI::Xaml::Controls::Primitives::FlyoutShowOptions::CreateInstance
 Microsoft::UI::Xaml::Controls::Primitives::IFlyoutShowOptions::{put_Position, put_Placement}
 Microsoft::UI::Xaml::Controls::Primitives::FlyoutPlacementMode
 Microsoft::UI::Xaml::Media::SolidColorBrush::CreateInstanceWithColor
-Microsoft::UI::Xaml::IUIElement::{TransformToVisual, get_XamlRoot}
+Microsoft::UI::Xaml::IUIElement::{TransformToVisual, get_XamlRoot, PointerWheelChanged}
 Microsoft::UI::Xaml::Media::IGeneralTransform::TransformPoint
 Microsoft::UI::Xaml::IXamlRoot::get_RasterizationScale
+Microsoft::UI::Xaml::Controls::IScrollViewer::{get_HorizontalOffset, get_ScrollableWidth, ChangeView}
+Microsoft::UI::Xaml::Input::IPointerRoutedEventArgs::{GetCurrentPoint, put_Handled}
+Microsoft::UI::Input::IPointerPoint::get_Properties
+Microsoft::UI::Input::IPointerPointProperties::{get_MouseWheelDelta, get_IsHorizontalMouseWheel}

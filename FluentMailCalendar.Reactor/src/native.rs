@@ -318,6 +318,8 @@ pub enum OnParent {
     PageAtEnd,
     /// Arrastrable, con la clave de lo que lleva (ver [`set_drag_source`]).
     Drag(u32),
+    /// Cinta que se desplaza a lo ancho con la rueda del raton.
+    WheelScroll,
 }
 
 /// Lo que se arrastra.
@@ -369,6 +371,22 @@ pub fn apply_swipe_modes() -> bool {
                     eprintln!("ARRASTRE {} {ready:?}", class_name(&row));
                 }
             }
+            OnParent::WheelScroll => {
+                use windows_core::Interface;
+                let scroll = std::iter::successors(parent(&row), parent)
+                    .take(6)
+                    .find_map(|ancestor| ancestor.cast::<crate::menu_bindings::IScrollViewer>().ok());
+                match scroll {
+                    Some(scroll) => {
+                        let result = wheel_to_horizontal(&row, &scroll);
+                        if report {
+                            eprintln!("RUEDA {result:?}");
+                        }
+                    }
+                    None if attempts + 1 < SWIPE_ATTEMPTS => waiting.push((element, action, attempts + 1)),
+                    None => {}
+                }
+            }
             OnParent::PageAtEnd => {
                 let scroll = std::iter::successors(Some(row), parent)
                     .take(8).find_map(|ancestor| query(&ancestor, &ISCROLL_VIEWER));
@@ -386,6 +404,34 @@ pub fn apply_swipe_modes() -> bool {
     let again = !waiting.is_empty();
     PENDING_PARENT.with(|pending| pending.borrow_mut().extend(waiting));
     again
+}
+
+/// La rueda del raton mueve la cinta a lo ancho cuando no cabe: si no, los botones del final
+/// solo se alcanzaban con el dedo. Si cabe entera, la rueda sigue su camino.
+fn wheel_to_horizontal(panel: &IInspectable, scroll: &crate::menu_bindings::IScrollViewer) -> windows_core::Result<()> {
+    use crate::menu_bindings as xaml;
+    use windows_core::Interface;
+    let ui: xaml::UIElement = panel.cast()?;
+    // Referencia debil: el panel vive dentro del ScrollViewer y no debe retenerlo.
+    let scroll = scroll.downgrade()?;
+    ui.PointerWheelChanged(move |_, args| {
+        let (Some(args), Some(scroll)) = (args.as_ref(), scroll.upgrade()) else { return };
+        let Ok(properties) = args.GetCurrentPoint(None::<&xaml::UIElement>).and_then(|point| point.Properties()) else { return };
+        if properties.IsHorizontalMouseWheel().unwrap_or(true) {
+            return;
+        }
+        let delta = f64::from(properties.MouseWheelDelta().unwrap_or(0));
+        let width = scroll.ScrollableWidth().unwrap_or(0.0);
+        if delta == 0.0 || width <= 0.0 {
+            return;
+        }
+        let offset = (scroll.HorizontalOffset().unwrap_or(0.0) - delta).clamp(0.0, width);
+        let _ = scroll.ChangeView(Some(offset), None, None);
+        let _ = args.SetHandled(true);
+    })
+    .map(|revoker| {
+        revoker.into_token();
+    })
 }
 
 fn register_scroll_paging(scroll: &IUnknown) -> windows_core::Result<()> {
