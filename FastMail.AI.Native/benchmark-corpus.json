@@ -1,0 +1,20 @@
+[
+  {"Language":"es","Category":"factura","Template":true,"Text":"Factura, importe, IVA, vencimiento y pago por transferencia."},
+  {"Language":"es","Category":"reunión","Template":true,"Text":"Invitación a una reunión, agenda, videollamada y confirmación de asistencia."},
+  {"Language":"es","Category":"soporte","Template":true,"Text":"Incidencia técnica, error de inicio de sesión, problema y solicitud de ayuda."},
+  {"Language":"en","Category":"invoice","Template":true,"Text":"Invoice, outstanding balance, VAT, due date and bank payment."},
+  {"Language":"en","Category":"meeting","Template":true,"Text":"Meeting invite, calendar agenda, video call and RSVP."},
+  {"Language":"en","Category":"support","Template":true,"Text":"Support ticket, software error, login problem and request for help."},
+  {"Language":"es","Category":"factura","Text":"Adjuntamos la factura F-034 de noviembre. El total vence en 30 días."},
+  {"Language":"es","Category":"factura","Text":"Queda pendiente el pago de 180 euros por los servicios del mes pasado."},
+  {"Language":"es","Category":"reunión","Text":"¿Puedes confirmar tu asistencia a la videollamada del jueves a las diez?"},
+  {"Language":"es","Category":"reunión","Text":"He movido la reunión de planificación al próximo martes. Adjunto la agenda."},
+  {"Language":"es","Category":"soporte","Text":"La aplicación se cierra al adjuntar un documento. ¿Podéis revisar la incidencia?"},
+  {"Language":"es","Category":"soporte","Text":"No consigo iniciar sesión desde ayer, ni siquiera después de cambiar la contraseña."},
+  {"Language":"en","Category":"invoice","Text":"Please pay invoice 1034 by 15 January using the attached bank details."},
+  {"Language":"en","Category":"invoice","Text":"Our accounting records show an outstanding balance for the November services."},
+  {"Language":"en","Category":"meeting","Text":"Could you join the video call at ten on Thursday? Please confirm your attendance."},
+  {"Language":"en","Category":"meeting","Text":"The planning meeting has moved to Tuesday. The new agenda is attached."},
+  {"Language":"en","Category":"support","Text":"The app crashes when a PDF attachment is selected. Can you investigate the error?"},
+  {"Language":"en","Category":"support","Text":"I have not been able to sign in since yesterday, even after resetting my password."}
+]
