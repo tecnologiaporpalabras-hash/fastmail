@@ -904,7 +904,11 @@ Ctrl+Intro  Enviar el correo que estás escribiendo\n\n\
 En la lista, desliza un correo a la izquierda o a la derecha para eliminarlo o archivarlo (se elige en Configuración).\n\
 El buscador de arriba busca en el correo ya descargado de todas tus cuentas, en los adjuntos y en tus contactos.";
 
-const NEWS_TEXT: &str = "0.2.37\n\
+const NEWS_TEXT: &str = "0.2.38\n\
+· Al pulsar Intro en el buscador, la lista muestra lo encontrado en todas las carpetas y cuentas, también lo que solo está en el servidor. Cada correo dice su cuenta y su carpeta.\n\
+· «Todo el correo» o solo la carpeta abierta, con un clic.\n\
+· La búsqueda en el servidor pregunta a todas las cuentas a la vez y ya no falla con servidores IMAP que avisan del progreso.\n\n\
+0.2.37\n\
 · Configuración por secciones, con índice a la izquierda como en la Configuración de Windows.\n\
 · «Crear una regla…» lleva directamente a Reglas.\n\
 · La cinta de redacción se desplaza con la rueda del ratón cuando la ventana es estrecha.\n\n\

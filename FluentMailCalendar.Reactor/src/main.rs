@@ -708,8 +708,13 @@ fn folder_tree(state: &AppState, account: &MailAccount, folders: &[MailFolder]) 
 }
 
 fn mail_list_pane(state: &AppState) -> Element {
-    let page = if state.unified_inbox { services::MailPage::default() } else { state.current_page() };
-    let (rows, total) = if state.unified_inbox {
+    let everywhere = state.search_everywhere && !state.query.trim().is_empty();
+    let page = if state.unified_inbox || everywhere { services::MailPage::default() } else { state.current_page() };
+    let (rows, total) = if everywhere {
+        let rows = store::mail_search::everywhere_results(state);
+        let total = rows.len();
+        (rows, total)
+    } else if state.unified_inbox {
         state.unified_page()
     } else {
         (page.messages.iter().map(|message| (state.selected_account_id.as_str(), message)).collect(), page.total_matches)
@@ -728,12 +733,20 @@ fn mail_list_pane(state: &AppState) -> Element {
     } else {
         mail.and_then(|mail| mail.error.clone())
     };
-    let folder_name = if state.unified_inbox { "Bandeja unificada".into() } else { state
+    let folder_name = if everywhere {
+        format!("Resultados de \u{201C}{}\u{201D}", one_line(state.query.trim(), 40))
+    } else if state.unified_inbox { "Bandeja unificada".into() } else { state
         .selected_folder()
         .map(|folder| folder.name.clone())
         .unwrap_or_else(|| "Correo".to_string())
     };
-    let count_label = if total == 0 {
+    let count_label = if everywhere {
+        match total {
+            0 => "En todas las carpetas y cuentas".to_string(),
+            1 => "1 correo · todas las carpetas y cuentas".to_string(),
+            _ => format!("{total} correos · todas las carpetas y cuentas"),
+        }
+    } else if total == 0 {
         "Sin mensajes".to_string()
     } else {
         format!("{} de {total}", rows.len())
@@ -746,7 +759,7 @@ fn mail_list_pane(state: &AppState) -> Element {
             .into(),
         None => Element::Empty,
     };
-    let can_load_more = rows.len() < total || (!state.offline && state.server_has_more());
+    let can_load_more = !everywhere && (rows.len() < total || (!state.offline && state.server_has_more()));
     // Con el redactor abierto el aviso se ve alli, junto a lo que se esta enviando.
     let list_notice = if state.compose.open { &None } else { &state.notice };
 
@@ -765,9 +778,13 @@ fn mail_list_pane(state: &AppState) -> Element {
             ))
             .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]),
             list_commands(state),
-            smart_views::view_tabs(state).unwrap_or_else(|| {
-                if state.unified_inbox { Element::Empty } else { category_filter(state) }
-            }),
+            if state.query.trim().is_empty() {
+                smart_views::view_tabs(state).unwrap_or_else(|| {
+                    if state.unified_inbox { Element::Empty } else { category_filter(state) }
+                })
+            } else {
+                search_scope(state, everywhere)
+            },
             error_bar,
             auto_reply_banner(state),
             notice_bar(list_notice),
@@ -775,7 +792,7 @@ fn mail_list_pane(state: &AppState) -> Element {
         .spacing(8.0)
         .padding(Thickness::uniform(12.0)),
         mail_list(state, &rows, syncing).grid_row(1),
-        button(if can_load_more {
+        if everywhere { Element::Empty } else { button(if can_load_more {
             "Cargar correos anteriores".to_string()
         } else {
             "No hay más mensajes".to_string()
@@ -784,10 +801,47 @@ fn mail_list_pane(state: &AppState) -> Element {
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .margin(Thickness::uniform(12.0))
         .on_click(store::load_more)
-        .grid_row(2),
+        .grid_row(2).into() },
     ))
     .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
     .background(ThemeRef::CardBackground)
+    .into()
+}
+
+/// Con texto en el buscador: elegir entre todo el correo (tambien el servidor) y la carpeta abierta,
+/// y como va la busqueda en los servidores.
+fn search_scope(state: &AppState, everywhere: bool) -> Element {
+    let here = if state.unified_inbox {
+        "Bandeja unificada".to_string()
+    } else {
+        state.selected_folder().map_or_else(|| "Esta carpeta".to_string(), |folder| one_line(&folder.name, 24))
+    };
+    let pill = |label: String, selected: bool, value: bool| -> Element {
+        let item = border(text_block(label).font_size(13.0))
+            .padding(Thickness::xy(12.0, 4.0))
+            .corner_radius(14.0)
+            .on_tapped(move || store::set_search_everywhere(value));
+        if selected { item.background(ThemeRef::SubtleFill).into() } else { item.background(Color::transparent()).into() }
+    };
+    let status: Element = match everywhere.then(|| store::mail_search::server_status(state)).flatten() {
+        Some(text) => text_block(text).font_size(12.0).foreground(ThemeRef::SecondaryText).wrap().into(),
+        None => Element::Empty,
+    };
+    vstack((
+        border(
+            hstack((pill("Todo el correo".into(), everywhere, true), pill(here, !everywhere, false))).spacing(2.0),
+        )
+        .padding(Thickness::uniform(2.0))
+        .corner_radius(16.0)
+        .border_thickness(Thickness::uniform(1.0))
+        .border_brush(ThemeRef::CardStroke)
+        .horizontal_alignment(HorizontalAlignment::Left),
+        status,
+    ))
+    .spacing(6.0)
+    // Al cambiar de ambito se monta de nuevo entero: Reactor no repinta bien los fondos del tema ni
+    // un hijo que aparece o desaparece en este bloque.
+    .with_key(format!("ambito:{everywhere}"))
     .into()
 }
 
@@ -944,8 +998,14 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
     if messages.is_empty() {
         let (title_text, detail) = if syncing {
             ("Cargando correo...", "Conectando con el servidor.")
+        } else if !state.query.trim().is_empty() && state.search_everywhere {
+            if state.server_search.as_ref().is_some_and(|search| search.pending) {
+                ("Buscando…", "Mirando el correo descargado y el de tus servidores.")
+            } else {
+                ("Sin resultados", "Nada coincide, ni en el correo descargado ni en tus servidores. Prueba con otras palabras.")
+            }
         } else if !state.query.trim().is_empty() {
-            ("Sin resultados", "Ningún mensaje cargado coincide con la búsqueda.")
+            ("Sin resultados en esta carpeta", "Pulsa \u{201C}Todo el correo\u{201D} para buscar en todas las carpetas, cuentas y en el servidor.")
         } else {
             ("Sin correos", "No hay mensajes en esta carpeta.")
         };
@@ -996,7 +1056,16 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
             mentioned: account.is_some_and(|account| services::mentions_me(message, &account.display_name, account.from_address())),
             account_id: account_id.to_string(),
             activity: activity.for_message(message),
-            account_indicator: account.filter(|_| state.unified_inbox).map(|account| (account.label(), account_color(account))),
+            account_indicator: account
+                .filter(|_| state.unified_inbox || (state.search_everywhere && !state.query.trim().is_empty()))
+                .map(|account| (account.label(), account_color(account))),
+            // En los resultados de todo el correo, cada fila dice su cuenta y su carpeta.
+            place: account.filter(|_| state.search_everywhere && !state.query.trim().is_empty()).map(|account| {
+                let folder = state.mail.get(account_id).and_then(|mail| {
+                    mail.folders.iter().find(|folder| folder.id == message.display_folder())
+                }).map_or("Carpeta del servidor", |folder| folder.name.as_str());
+                format!("{} · {}", account.label(), one_line(folder, 24))
+            }),
             smart_mark: if state.settings.smart_inbox.enabled {
                 account.and_then(|account| state.manual_interest(account, message)).map(|interest| {
                     let glyph = match interest {
@@ -1018,7 +1087,7 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
     // Al cambiar de vista o de filtro, la lista se monta de nuevo: el reordenado con claves de
     // windows-reactor mezcla filas viejas y nuevas cuando muchas cambian de sitio a la vez.
     let view = if state.smart_view_active() { state.current_view_id() } else { "" };
-    let scope = if state.unified_inbox { "unificada".to_string() } else {
+    let scope = if state.search_everywhere && !state.query.trim().is_empty() { "resultados".to_string() } else if state.unified_inbox { "unificada".to_string() } else {
         store::body_key(&state.selected_account_id, &state.selected_folder_id)
     };
     if let Some(marshaller) = native::ui_marshaller() {
@@ -1103,6 +1172,8 @@ struct MailRowProps {
     account_id: String,
     activity: store::activity::MessageActivity,
     account_indicator: Option<(String, Color)>,
+    /// En los resultados de todo el correo: cuenta y carpeta, escritas bajo el asunto.
+    place: Option<String>,
     /// Icono y explicacion de la bandeja inteligente (prioridad alta o requiere respuesta).
     smart_mark: Option<(String, String)>,
     menu: Option<mail_menu::RowMenu>,
@@ -1281,6 +1352,12 @@ impl Component<MailRowProps> for MailRow {
         } else {
             line(one_line(&message.preview, 58)).font_size(12.0).foreground(ThemeRef::SecondaryText).into()
         };
+        let place: Element = match &props.place {
+            Some(place) => hstack((glyph("\u{E8B7}", 11.0).foreground(ThemeRef::SecondaryText), line(place.clone()).font_size(11.5).foreground(ThemeRef::SecondaryText)))
+                .spacing(5.0)
+                .into(),
+            None => Element::Empty,
+        };
         let bar = border(Element::Empty).background(if message.unread {
             BrushBinding::from(ThemeRef::Accent)
         } else {
@@ -1296,6 +1373,7 @@ impl Component<MailRowProps> for MailRow {
                     grid((subject, date.margin(Thickness { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }).grid_column(1)))
                         .columns([GridLength::Star(1.0), GridLength::Auto]),
                     preview,
+                    place,
                 ))
                 .spacing(1.0)
                 .padding(if props.compact {

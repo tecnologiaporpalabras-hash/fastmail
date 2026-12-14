@@ -233,6 +233,16 @@ pub fn search_messages(
                 result.skipped_folders += 1;
                 last_error = Some(error.to_string());
             }
+            // Una respuesta que no se entiende deja la conexion desacompasada: se para aqui, pero lo
+            // encontrado en las carpetas anteriores se conserva.
+            Err(error @ imap::Error::Parse(_)) if successful => {
+                result.skipped_folders += 1;
+                last_error = Some(error.to_string());
+                break;
+            }
+            Err(imap::Error::Parse(_)) => {
+                return Err("El servidor respondió de una forma que Pulse Mail no entiende.".into());
+            }
             Err(error) => return Err(error.to_string()),
         }
         drain_unsolicited(&session);
@@ -286,7 +296,8 @@ fn search_folder_on<S: Read + Write>(
     if mailbox.exists == 0 {
         return Ok((Vec::new(), false));
     }
-    let mut uids: Vec<_> = session.uid_search(criteria)?.into_iter().collect();
+    let raw = session.run_command_and_read_response(format!("UID SEARCH {criteria}"))?;
+    let mut uids = search_uids(&raw);
     uids.sort_unstable_by(|left, right| right.cmp(left));
     let has_more = uids.len() > limit;
     let set = uids.into_iter().take(limit).map(|uid| uid.to_string()).collect::<Vec<_>>().join(",");
@@ -295,6 +306,26 @@ fn search_folder_on<S: Read + Write>(
     }
     let fetched = session.uid_fetch(set, "(UID FLAGS BODY.PEEK[HEADER])")?;
     Ok((messages_from_fetch(&fetched, folder_id, mailbox.uid_validity), has_more))
+}
+
+/// Numeros de las lineas `* SEARCH`. Se lee a mano porque algunos servidores (Dovecot sin indice
+/// de texto) mandan avisos de progreso como `* OK Searched 15% of the mailbox` mientras buscan, y
+/// la libreria IMAP los toma por un error y pierde toda la busqueda de esa cuenta.
+fn search_uids(raw: &[u8]) -> Vec<u32> {
+    let text = String::from_utf8_lossy(raw);
+    let mut uids: Vec<u32> = text
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_end();
+            let rest = line.strip_prefix("* ")?;
+            let (keyword, numbers) = rest.split_once(' ').unwrap_or((rest, ""));
+            keyword.eq_ignore_ascii_case("SEARCH").then_some(numbers)
+        })
+        .flat_map(|numbers| numbers.split_whitespace().map_while(|number| number.parse::<u32>().ok()))
+        .collect();
+    uids.sort_unstable();
+    uids.dedup();
+    uids
 }
 
 pub fn fetch_conversation(
@@ -1251,6 +1282,15 @@ mod tests {
             !commands.iter().any(|command| command.contains("SEARCH")),
             "no debe enumerar todo el buzón"
         );
+    }
+
+    #[test]
+    fn search_reads_uids_and_ignores_progress_notices() {
+        let raw = b"* OK Searched 15% of the mailbox, ETA 0:52\r\n* OK Searched 70% of the mailbox, ETA 0:10\r\n* SEARCH 812 7 45\r\n* 3 EXISTS\r\n";
+        assert_eq!(search_uids(raw), vec![7, 45, 812]);
+        assert!(search_uids(b"* SEARCH\r\n").is_empty());
+        // Con CONDSTORE el servidor anade (MODSEQ n) al final: no son UID.
+        assert_eq!(search_uids(b"* search 3 9 (MODSEQ 917162500)\r\n"), vec![3, 9]);
     }
 
     #[test]

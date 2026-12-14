@@ -323,6 +323,9 @@ pub struct AppState {
     pub search_tab: SearchTab,
     pub indexed_search: Option<mail_search::IndexedSearch>,
     pub server_search: Option<mail_search::ServerSearch>,
+    /// Tras pulsar Intro, la lista muestra lo encontrado en todas las carpetas y cuentas (lo
+    /// descargado y lo que devuelve el servidor), como Outlook. Si no, solo filtra la carpeta.
+    pub search_everywhere: bool,
     pub pending_move_detail: Option<(String, i64)>,
     pub list_filter: services::ListFilter,
     /// Pospuestos, envios programados y correos que esperan respuesta.
@@ -702,6 +705,7 @@ impl AppState {
         self.query.clear();
         self.indexed_search = None;
         self.server_search = None;
+        self.search_everywhere = false;
         self.category_filter = "focused".to_string();
     }
 
@@ -1537,6 +1541,9 @@ pub fn set_query(query: String) {
             state.indexed_search = None;
             state.server_search = None;
         }
+        if query.trim().is_empty() {
+            state.search_everywhere = false;
+        }
         state.query = query.clone();
         state.visible_count = PAGE_SIZE;
     });
@@ -1587,16 +1594,42 @@ pub fn type_search(query: String) {
     }
 }
 
-/// Intro en el buscador: queda en las recientes y se ve la lista filtrada.
+/// Intro en el buscador: queda en las recientes y la lista muestra lo encontrado en todo el correo;
+/// a la vez se pregunta a los servidores de tus cuentas por lo que no esta descargado.
 pub fn submit_search(query: String) {
     save_settings_after(|state| services::remember_search(&mut state.settings.recent_searches, &query, RECENT_SEARCHES));
-    search(query);
+    search(query.clone());
+    let everywhere = !query.trim().is_empty();
     mutate(|state| {
         state.search_open = false;
+        state.search_everywhere = everywhere;
+        state.selection_mode = false;
+        state.checked_message_ids.clear();
+        if state.search_tab == SearchTab::Contacts {
+            state.search_tab = SearchTab::All;
+        }
         if state.page != AppPage::Mail {
             state.page = AppPage::Mail;
         }
     });
+    if everywhere {
+        mail_search::start_server_search();
+    }
+}
+
+/// Cambia la lista entre los resultados de todo el correo y solo la carpeta abierta.
+pub fn set_search_everywhere(everywhere: bool) {
+    let start = mutate(|state| {
+        if state.query.trim().is_empty() || state.search_everywhere == everywhere {
+            return false;
+        }
+        state.search_everywhere = everywhere;
+        state.visible_count = PAGE_SIZE;
+        everywhere && state.server_search.as_ref().is_none_or(|search| search.query != state.query)
+    });
+    if start {
+        mail_search::start_server_search();
+    }
 }
 
 /// Abre un correo encontrado, aunque este en otra cuenta o carpeta.
@@ -2133,6 +2166,7 @@ static LAST_TAP: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 /// Pulsar una fila. Devuelve la cuenta y el correo si ha sido un doble clic, para abrirlo aparte.
 pub fn activate_message(account_id: &str, message_id: &str) -> Option<(String, String)> {
+    mail_search::bring_result(account_id, message_id);
     if !select_row_account(account_id, message_id) {
         return None;
     }
@@ -2161,7 +2195,7 @@ fn select_row_account(account_id: &str, message_id: &str) -> bool {
         return true;
     }
     mutate(|state| {
-        if !state.unified_inbox {
+        if !state.unified_inbox && !state.search_everywhere {
             return false;
         }
         let Some(message) = state.find_message(account_id, message_id) else { return false };
