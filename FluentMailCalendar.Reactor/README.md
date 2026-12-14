@@ -1,140 +1,123 @@
 # Fluent Mail & Calendar Reactor
 
-Prototipo nativo para Windows 11 hecho con Rust y Windows Reactor, inspirado por
-`microsoft/windows-rs` y pensado como una alternativa ligera a clientes de correo
-pesados.
+Cliente de correo nativo para Windows 11, hecho con Rust y Windows Reactor (WinUI 3),
+sin Electron. Los correos en HTML usan WebView2 solo mientras se leen o se redactan. Windows Reactor aun es experimental: `Cargo.toml` lo fija a una
+revisión concreta de `microsoft/windows-rs`, porque el crate publicado es un placeholder.
 
-## Estado
+## Añadir una cuenta
 
-Windows Reactor todavia no esta disponible como crate estable real en crates.io:
-el paquete publicado es un placeholder. Por eso este prototipo apunta al commit
-`9ed8353d8f9eaa581a8809947f503d03a60cc3aa` de `microsoft/windows-rs`.
+En **Cuentas**, escribe tu email: los servidores conocidos se rellenan solos.
 
-## Enfoque
+- **Gmail, Outlook, Hotmail y Microsoft 365:** pulsa **Añadir cuenta**, elige el proveedor e
+  identifícate en su página oficial. La app no ve tu contraseña. Requiere compilar con los
+  identificadores de la aplicación, como explica [PRUEBA.md](PRUEBA.md).
+- **Yahoo, iCloud, AOL y similares:** exigen una *contraseña de aplicación* generada en la web del
+  proveedor. Tu contraseña normal será rechazada.
+- **Fastmail, Zoho, GMX o servidor propio:** IMAP/SMTP con los datos del proveedor.
+  Proton necesita Proton Mail Bridge.
 
-- Shell con `NavigationView`.
-- Diseno inspirado en Apple Mail, Outlook y Proton Mail: paneles claros, lista escaneable, lector calmado, menos ruido tecnico en la pantalla principal.
-- Vistas de correo, calendario, contactos, pendientes, cuentas, firmas y configuracion.
-- Bandeja real IMAP bajo demanda, sin datos de demostracion de correo.
-- Cambio de carpeta con reseteo de pagina y seleccion.
-- Acciones de lector: responder, reenviar, archivar y eliminar con feedback local.
-- Redaccion con Para, CC, CCO, asunto, editor enriquecido nativo, validacion minima y confirmacion al descartar.
-- Autosave de borrador en JSON local; se recupera al volver a abrir la app y se elimina al enviar/descartar.
-- Responder y reenviar abren el compositor con campos prellenados.
-- Calendario con creacion local de eventos y validacion de titulo/hora.
-- Pantallas dedicadas de Cuentas y Firmas, con persistencia en JSON local.
-- Gestion de cuentas como entradas independientes: crear, editar y borrar sin mezclar datos al cambiar de proveedor.
-- IMAP real: prueba de conexion y lectura de vista previa de INBOX con limite de mensajes.
-- Bandeja principal capaz de cargar/actualizar los ultimos 100 mensajes IMAP sin descargar cuerpos completos ni adjuntos.
-- Cache local de los ultimos mensajes cargados por cuenta para abrir rapido y seguir viendo el correo reciente sin red.
-- SMTP real: envio de mensaje de prueba usando contrasena/app password de sesion o guardada cifrada.
-- Microsoft 365 real inicial: OAuth device-code, refresh token opcional cifrado, lectura de perfil y vista previa de INBOX mediante Microsoft Graph.
-- `virtual_list` para evitar materializar toda la bandeja en UI.
-- Estado explicito: loading, loaded, empty, error y offline.
-- Tema claro/oscuro via recursos de WinUI (`ThemeRef`).
-- Panel de configuracion con metricas iniciales de arranque/cache y estado de sync local.
-- Sin WebView, Electron ni app web embebida.
+Con **Recordar las credenciales**, la contraseña o el token se cifran con DPAPI para tu usuario
+de Windows; sin esa opción se olvidan al cerrar la app.
 
-## Cuentas
+## Que hace
 
-La pantalla `Cuentas` permite empezar con dos rutas:
+- Varias cuentas a la vez, cada una con sus carpetas reales y contadores de no leidos.
+- Bandeja unificada con el color de cada cuenta. Abre **Conversación** en el lector para reunir
+  los mensajes del hilo, incluidos los de Enviados y los que aún estén en Outlook, Gmail o IMAP.
+  Los cuerpos se descargan al abrir cada mensaje.
+- Leer, responder, responder a todos, reenviar, archivar, borrar y marcar como leido, también en lote.
+- Redactar con Para, CC, CCO, firma, adjuntos y borrador guardado automaticamente.
+- Guardar adjuntos en Descargas.
+- Abrir archivos EML en el lector local, exportar correos como EML y guardar una copia JSON de
+  la configuración. Las credenciales y los mensajes guardados quedan fuera de esa copia.
+- Guarda cabeceras y cuerpos descargados en SQLite. El buscador local admite texto completo y filtros
+  como `de:ana asunto:factura adjunto:sí desde:2026-01-01`.
+- **Buscar en el servidor** consulta los buzones de Microsoft Graph, Gmail o IMAP cuando elijas esa
+  acción en el buscador. Usa `cuenta:` para limitar las cuentas y más términos o fechas para acotar
+  los resultados. Se muestran hasta 25 resultados por cuenta.
+- En **Enviar y recibir → Trabajar sin conexión** puedes leer los mensajes descargados, redactar,
+  cambiar el estado de lectura, archivar, mover y enviar mensajes a la papelera. Los cambios se
+  guardan en la cola y se sincronizan al volver al modo conectado. En **Movimientos pendientes**
+  puedes consultar el estado de cada orden y quitarla mientras está en cola o por revisar.
+- Comprueba el correo cada cinco minutos y al volver de una suspensión detectada. IMAP usa IDLE
+  cuando el servidor lo admite, y Microsoft Graph usa delta para las carpetas sincronizadas.
+- **Calendario** de día, semana, mes y año con los calendarios de todas las cuentas de Microsoft 365,
+  cada uno con su color, la línea de «ahora» y los eventos de todo el día arriba. La columna lateral
+  tiene un mini mes con puntos por calendario, la lista de próximos agrupada por día y las casillas para
+  ver u ocultar cada calendario. Los **conjuntos** guardan qué calendarios se ven («Trabajo», «Casa»...)
+  y se aplican con un clic. Las tareas con fecha de To Do y Google Tasks aparecen junto a los eventos.
+- **Alta rápida en lenguaje natural**, en español e inglés: «Comida con Ana mañana a las 14 en Bilbao»,
+  «reunión cada lunes 9:00 /trabajo», «tarea pagar la luz el viernes», «Standup every weekday at 9:30am».
+  Entiende fechas, horas, rangos, duraciones, repeticiones, lugar (tras «en», «at» o «@») y el
+  calendario tras «/». Enseña lo entendido antes de crear nada. Crear eventos pide el permiso
+  `Calendars.ReadWrite`: las sesiones anteriores ven **Permitir crear eventos** la primera vez.
+- **Detalle del evento** con ubicación, organizador, asistentes y su respuesta, notas, enlace a la
+  videollamada (Teams, Zoom, Meet, Webex...) y **Abrir en Outlook**.
+- **Bandeja inteligente:** pestañas por tema, estado y prioridad (Prioritarios, Requieren respuesta,
+  Documentos, Newsletters...). Usa **Interés** en el lector o el clic derecho en una fila para marcar ejemplos y alterna entre
+  **Interesantes**, **Otros** y **Todos**, también en la bandeja unificada. Con el índice local
+  activo, Pulse Mail usa la similitud con tus ejemplos guardados por cuenta.
+- **Resumen de correo:** al abrir, muestra por cuenta los correos de las últimas 24 horas, los no
+  leídos y los pendientes detectados. Con el lector vacío se actualiza tras 30 minutos. En
+  **Fuente del resumen** puedes usar la Bandeja inteligente, un modelo generativo local o el
+  proveedor de Intelligence. Las cuentas confidenciales usan el modelo local.
+- **Autoarchivo:** en **Remitente → Autoarchivar próximos correos…**, autoriza a un remitente
+  concreto de ese buzón. Revisa y desactiva la regla en **Configuración → Bandeja inteligente →
+  Lo aprendido**. Los movimientos se realizan hacia Archivo.
+- **Intelligence (opcional, desactivada por defecto):** resume el correo abierto, sugiere un borrador
+  de respuesta y ayuda a mejorar, acortar, cambiar el tono o traducir al español y al inglés.
+  Admite DeepSeek, Ollama, LM Studio y otros servicios compatibles. Las cuentas confidenciales se
+  procesan en un servicio local de este equipo. [Arquitectura de Intelligence](docs/AI_ARCHITECTURE.md).
+- **Inteligencia artificial local en NPU (ARM64):** Granite 97M permite **Buscar por significado**
+  en español e inglés en el correo descargado. MiniLM-v2 sugiere temas en la Bandeja inteligente
+  y cubre la búsqueda mientras se prepara el índice de Granite. En Configuración se pueden elegir
+  las cuentas que participan. El paquete de la Store no incluye el modelo MiniLM-v2 (90 MB): se
+  descarga desde esa tarjeta con **Descargar modelo**, de las fuentes oficiales y comprobando el
+  SHA-256 de cada archivo. [Instalación y diagnóstico](docs/WINDOWS_ML.md).
+  [Evaluación de Granite](docs/GRANITE_EVALUATION.md).
 
-- `IMAP/SMTP`: servidor, puertos, usuario y contrasena de sesion. Si se activa recordar credenciales, la contrasena se guarda cifrada con DPAPI para el usuario actual de Windows.
-- `Microsoft 365`: tenant y Client ID de una App Registration publica. El login usa device-code; el refresh token puede guardarse cifrado y el access token queda solo en memoria.
+## Limitaciones
 
-Cada alta crea una cuenta limpia con su propio `id`, proveedor, cache y secretos.
-Editar reemplaza esa misma identidad; borrar elimina tambien secretos y cache de
-esa cuenta. Esta organizacion toma como referencia la separacion de Wino Mail
-entre pagina de gestion de cuentas, servicios de cuenta y limpieza asociada al
-borrado, sin copiar codigo del proyecto GPL.
+- Los filtros remotos dependen del proveedor. En IMAP, los filtros por adjuntos funcionan sobre
+  el correo descargado. En Gmail, usa texto libre para buscar palabras que puedan estar en el cuerpo.
+- En IMAP, la búsqueda de conversaciones depende de las referencias de cada mensaje. Pulse Mail
+  avisa si encuentra errores en alguna carpeta o si alcanza los límites de la consulta.
+- La vista HTML consume memoria mientras hay un mensaje abierto. Se puede desactivar en Configuración.
+- Gmail ofrece OAuth con el Client ID de la app o IMAP/SMTP con contraseña de aplicación.
+- Graph usa una sesión de subida por archivo grande, hasta 150 MB por archivo. El proveedor puede
+  aplicar un límite inferior al tamaño del mensaje o restricciones en buzones compartidos.
+- El borrado definitivo requiere conexión. Para sincronizar movimientos offline en IMAP, el
+  servidor debe admitir `UID MOVE`. Si Pulse Mail pierde la confirmación de un movimiento, lo
+  muestra como **Por revisar** para que puedas comprobarlo en el buzón.
+- El calendario solo se sincroniza con cuentas de Microsoft. Google Calendar necesitaría un permiso
+  más de Google y las cuentas IMAP no traen CalDAV. Tareas y Contactos se sincronizan con Microsoft y Google.
+- El alta rápida no invita a nadie (Graph enviaría las invitaciones por correo) ni edita o borra eventos.
 
-La pantalla `Firmas` guarda la firma local y la inserta al redactar,
-responder o reenviar.
+## Compilar y ejecutar
 
-Si hay una cuenta IMAP/SMTP guardada, la vista de Correo muestra un cuadro de
-contrasena de sesion y permite cargar la bandeja real directamente desde el panel
-izquierdo. Si hay una cuenta Microsoft 365, el mismo panel permite iniciar el
-codigo de dispositivo, comprobar el login y cargar la bandeja por Graph. La
-carga usa ventanas acotadas de mensajes para mantener el arranque rapido incluso
-con buzones grandes.
-
-El envio desde el compositor principal usa SMTP si hay una cuenta IMAP/SMTP
-guardada, servidor SMTP configurado y contrasena disponible en sesion o cifrada
-por DPAPI.
-
-## Por que Reactor
-
-La meta es reducir trabajo de arranque y memoria frente a una pila C#/XAML
-pesada, manteniendo una UI declarativa y nativa. A cambio, Windows Reactor aun
-es una tecnologia experimental, asi que este proyecto vive como prototipo
-paralelo.
-
-## Compilacion
-
-Este prototipo usa `.cargo/config.toml` para definir `CARGO_WORKSPACE_DIR` y
-apuntar al clon local `C:/tmp/windows-rs-reactor`, porque el `build.rs` de
-Windows Reactor espera ejecutarse dentro del workspace de `windows-rs`.
-
-Tambien existe una solucion MSBuild funcional en la raiz:
-
-```powershell
-dotnet build ..\FluentMailCalendar.Reactor.sln -c Debug -p:Platform=ARM64
-dotnet build ..\FluentMailCalendar.Reactor.sln -c Release -p:Platform=x64
-```
-
-En Visual Studio:
-
-1. Abre `FluentMailCalendar.Reactor.sln`.
-2. Selecciona `Debug|x64` o `Debug|ARM64`.
-3. Compila la solucion. El proyecto MSBuild llamara a Cargo y copiara el exe a `artifacts`.
-4. Para F5, elige el perfil `Fluent Mail Reactor (x64)` o `Fluent Mail Reactor (ARM64)` despues de la primera compilacion.
-5. Para implementar/publicar desde Visual Studio, usa `Build > Deploy Solution` o `Publish`. La app portable se copia a:
-
-```text
-%LOCALAPPDATA%\Programs\FluentMailCalendarReactor\<Configuration>\<Platform>
-```
-
-La salida de `Publish` incluye tambien `fluent-mail-calendar-reactor.exe`,
-`resources.pri` y `Microsoft.WindowsAppRuntime.Bootstrap.dll`.
-
-El proyecto muestra los archivos `Cargo.toml`, `.cargo`, `src/*.rs`, `README` y
-`ARCHITECTURE` en el Solution Explorer para editar la app desde Visual Studio.
-
-La cache local de correo se guarda por cuenta en:
-
-```text
-%APPDATA%\FluentMailCalendarReactor\mail-cache
-```
-
-La solucion deja los binarios ejecutables en:
-
-```text
-artifacts\FluentMailCalendar.Reactor\<Configuration>\<Platform>
-```
-
-El paquete fuente de la solucion se genera como:
-
-```text
-artifacts\FluentMailCalendar.Reactor.SlnPackage.zip
-```
-
-```powershell
-cd .\FluentMailCalendar.Reactor
-cargo build --target aarch64-pc-windows-msvc
-cargo build --target x86_64-pc-windows-msvc
-```
-
-Para ejecutar en el host actual:
+Requiere Rust y las Build Tools de Visual Studio con el SDK de Windows. La primera
+compilacion descarga el Windows App SDK de NuGet y lo deja junto al ejecutable.
 
 ```powershell
 cargo run
+cargo test
+cargo build --release --target x86_64-pc-windows-msvc
+cargo build --release --target aarch64-pc-windows-msvc
 ```
 
-## Siguiente iteracion
+También hay una solucion para Visual Studio, cuyo proyecto envoltorio apunta a .NET 10:
 
-- Reemplazar la cache JSON por SQLite.
-- Implementar delta sync por proveedor.
-- Completar Graph Mail/Calendar con delta queries y carpetas reales.
-- Conectar el compositor principal a Microsoft Graph para envio M365.
-- Medir memoria en Debug/Release.
-- Separar vistas en modulos cuando la API de Reactor se estabilice.
+```powershell
+dotnet build ..\FluentMailCalendar.Reactor.sln -c Release -p:Platform=x64
+```
+
+Los binarios quedan en `artifacts\FluentMailCalendar.Reactor\<Configuration>\<Platform>`.
+Para distribuir la app hay que copiar la carpeta entera, no solo el `.exe`.
+
+## Datos
+
+Los ajustes, `mail.sqlite`, el borrador y los secretos cifrados se guardan en
+`%APPDATA%\FluentMailCalendarReactor`. La primera lectura migra las cachés JSON compatibles.
+La variable `FLUENT_MAIL_DATA_DIR` permite usar otra carpeta para pruebas.
+
+Más detalles en [ARCHITECTURE.md](ARCHITECTURE.md).

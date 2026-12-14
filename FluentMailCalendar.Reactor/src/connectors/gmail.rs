@@ -1,0 +1,938 @@
+//! Gmail con su API: permite pedir un permiso mas concreto que el acceso total que exige IMAP.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+use super::graph::{Profile, https_agent};
+use super::{Conversation, MessagePage, QueuedMoveError, ServerSearchPage, imap, oauth, relocated_message, smtp};
+use crate::model::{
+    ContactCard, Draft, FolderRole, MailAccount, MailFolder, MailMessage, MessageBody, TaskItem, TaskList,
+    parse_recipients, recipient_address,
+};
+use crate::services::mail_search::{MailSearch, SearchField};
+
+const GMAIL_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+const TASKS_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
+const PEOPLE_BASE: &str = "https://people.googleapis.com/v1";
+const USERINFO: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
+/// Gmail no tiene etiqueta de archivo: es el correo que ha salido de la bandeja de entrada.
+const ARCHIVE_ID: &str = "FM_ARCHIVE";
+const ARCHIVE_QUERY: &str = "-in:inbox -in:sent -in:drafts -in:trash -in:spam";
+const SYSTEM_LABELS: [(&str, FolderRole); 5] = [
+    ("INBOX", FolderRole::Inbox),
+    ("SENT", FolderRole::Sent),
+    ("DRAFT", FolderRole::Drafts),
+    ("TRASH", FolderRole::Trash),
+    ("SPAM", FolderRole::Junk),
+];
+const MAX_LABELS: usize = 60;
+const MAX_PAGE_SIZE: usize = 500;
+/// Cada mensaje de la lista es una peticion. Muy por debajo del limite de Gmail por usuario.
+const PARALLEL_REQUESTS: usize = 8;
+const HEADERS: [&str; 14] = [
+    "From",
+    "To",
+    "Cc",
+    "Reply-To",
+    "Subject",
+    "Date",
+    "Message-ID",
+    "References",
+    "In-Reply-To",
+    "Content-Type",
+    // Senales de correo masivo o automatico para la bandeja inteligente.
+    "List-Unsubscribe",
+    "List-Id",
+    "Auto-Submitted",
+    "Precedence",
+];
+
+pub fn fetch_profile(access_token: &str) -> Result<Profile, String> {
+    let value = Client::new("", access_token).get_url(USERINFO)?;
+    Ok(Profile {
+        display_name: value["name"].as_str().unwrap_or_default().to_string(),
+        address: value["email"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
+pub fn list_folders(account: &MailAccount) -> Result<Vec<MailFolder>, String> {
+    Client::for_account(account)?.list_folders()
+}
+
+pub fn fetch_page(account: &MailAccount, folder: &MailFolder, offset: u32, limit: u32) -> Result<MessagePage, String> {
+    Client::for_account(account)?.fetch_page(folder, offset as usize, limit as usize)
+}
+
+pub fn fetch_body(account: &MailAccount, message: &MailMessage) -> Result<MessageBody, String> {
+    Ok(imap::parse_body(&fetch_raw(account, message)?))
+}
+
+pub fn search_messages(
+    account: &MailAccount, folders: &[MailFolder], query: &MailSearch, limit: usize,
+) -> Result<ServerSearchPage, String> {
+    Client::for_account(account)?.search_messages(folders, query, limit)
+}
+
+pub fn fetch_conversation(
+    account: &MailAccount, folders: &[MailFolder], anchor: &MailMessage,
+) -> Result<Conversation, String> {
+    Client::for_account(account)?.fetch_conversation(folders, anchor)
+}
+
+fn gmail_search_expression(query: &MailSearch) -> Result<String, String> {
+    let mut clauses = Vec::new();
+    for term in &query.terms {
+        let value = format!("\"{}\"", term.value.replace('\\', "\\\\").replace('"', "\\\""));
+        let clause = match term.field {
+            SearchField::Any => value,
+            SearchField::Sender => format!("from:{value}"),
+            SearchField::Recipient => format!("{{to:{value} cc:{value}}}"),
+            SearchField::Subject => format!("subject:{value}"),
+            SearchField::Attachment => format!("filename:{value}"),
+            SearchField::Body => return Err("Gmail no ofrece un filtro exclusivo del cuerpo. Busca esas palabras como texto libre.".into()),
+        };
+        clauses.push(clause);
+    }
+    if let Some(after) = query.after {
+        clauses.push(format!("after:{}", after.saturating_sub(1)));
+    }
+    if let Some(before) = query.before {
+        clauses.push(format!("before:{before}"));
+    }
+    if let Some(attached) = query.attachments {
+        clauses.push(if attached { "has:attachment".into() } else { "-has:attachment".into() });
+    }
+    Ok(clauses.join(" "))
+}
+
+fn search_folder<'a>(message: &Value, folders: &'a [MailFolder]) -> &'a str {
+    let labels = message["labelIds"].as_array();
+    let has = |id: &str| labels.is_some_and(|labels| labels.iter().any(|label| label.as_str() == Some(id)));
+    // Papelera y spam ganan a otras etiquetas. Las etiquetas del usuario siguen ordenadas por
+    // la lista de carpetas. El archivo virtual sirve para correo sin una etiqueta visible.
+    ["TRASH", "SPAM", "INBOX", "SENT", "DRAFT"].into_iter().find(|id| has(id))
+        .or_else(|| folders.iter().find(|folder| has(&folder.id)).map(|folder| folder.id.as_str()))
+        .unwrap_or(ARCHIVE_ID)
+}
+
+pub fn fetch_raw(account: &MailAccount, message: &MailMessage) -> Result<Vec<u8>, String> {
+    Client::for_account(account)?.fetch_raw(message)
+}
+
+pub fn download_attachment(account: &MailAccount, message: &MailMessage, attachment_id: &str) -> Result<Vec<u8>, String> {
+    imap::attachment_from_raw(&Client::for_account(account)?.fetch_raw(message)?, attachment_id)
+}
+
+pub fn set_read(account: &MailAccount, message: &MailMessage, read: bool) -> Result<(), String> {
+    Client::for_account(account)?.set_read(message, read)
+}
+
+pub fn move_message(account: &MailAccount, message: &MailMessage, target_id: &str) -> Result<(), String> {
+    Client::for_account(account)?.move_message(message, target_id)
+}
+
+/// En Gmail, la marca de seguimiento es la estrella.
+pub fn set_flagged(account: &MailAccount, message: &MailMessage, flagged: bool) -> Result<(), String> {
+    let client = Client::for_account(account)?;
+    if flagged { client.modify(message, &["STARRED"], &[]) } else { client.modify(message, &[], &["STARRED"]) }
+}
+
+pub fn apply_queued_move(account: &MailAccount, message: &MailMessage, target: &MailFolder) -> Result<Option<MailMessage>, QueuedMoveError> {
+    let client = Client::for_account(account).map_err(QueuedMoveError::Retry)?;
+    client.apply_queued_move(message, target)
+}
+
+pub fn send(account: &MailAccount, draft: &Draft) -> Result<(), String> {
+    let raw = raw_with_bcc(smtp::build_message(account, draft)?.formatted(), &draft.bcc);
+    Client::for_account(account)?.send_raw(&raw)
+}
+
+fn tasks_client(account: &MailAccount) -> Result<Client, String> {
+    Ok(Client::new(TASKS_BASE, &oauth::access_token(account)?))
+}
+
+pub fn list_tasks(account: &MailAccount) -> Result<(Vec<TaskList>, Vec<TaskItem>), String> {
+    tasks_client(account)?.list_tasks()
+}
+
+pub fn add_task(
+    account: &MailAccount,
+    list_id: &str,
+    title: &str,
+    due: Option<chrono::NaiveDate>,
+) -> Result<TaskItem, String> {
+    tasks_client(account)?.add_task(list_id, title, due)
+}
+
+pub fn set_task_completed(account: &MailAccount, task: &TaskItem, completed: bool) -> Result<(), String> {
+    tasks_client(account)?.set_task_completed(task, completed)
+}
+
+pub fn delete_task(account: &MailAccount, task: &TaskItem) -> Result<(), String> {
+    tasks_client(account)?.delete_task(task)
+}
+
+pub fn list_contacts(account: &MailAccount) -> Result<Vec<ContactCard>, String> {
+    Client::new(PEOPLE_BASE, &oauth::access_token(account)?).list_contacts()
+}
+
+fn task_from_json(list_id: &str, value: &Value) -> TaskItem {
+    TaskItem {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        list_id: list_id.to_string(),
+        title: value["title"].as_str().unwrap_or_default().to_string(),
+        completed: value["status"].as_str() == Some("completed"),
+        due: value["due"].as_str().and_then(crate::planner::parse_day),
+    }
+}
+
+fn contact_from_json(value: &Value) -> ContactCard {
+    let strings = |list: &str, field: &str| -> Vec<String> {
+        value[list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item[field].as_str())
+            .map(str::to_string)
+            .collect()
+    };
+    ContactCard {
+        id: value["resourceName"].as_str().unwrap_or_default().to_string(),
+        name: strings("names", "displayName").into_iter().next().unwrap_or_default(),
+        company: strings("organizations", "name").into_iter().next().unwrap_or_default(),
+        emails: strings("emailAddresses", "value"),
+        phones: strings("phoneNumbers", "value"),
+    }
+}
+
+/// `lettre` quita la copia oculta de las cabeceras, pero la API de Gmail lee de ahi los destinatarios
+/// (y la borra antes de entregar el mensaje).
+fn raw_with_bcc(raw: Vec<u8>, bcc: &str) -> Vec<u8> {
+    let addresses: Vec<String> = parse_recipients(bcc).iter().map(|item| recipient_address(item).to_string()).collect();
+    if addresses.is_empty() {
+        return raw;
+    }
+    let mut out = format!("Bcc: {}\r\n", addresses.join(", ")).into_bytes();
+    out.extend(raw);
+    out
+}
+
+fn role_of_label(id: &str) -> FolderRole {
+    SYSTEM_LABELS.iter().find(|(label, _)| *label == id).map_or(FolderRole::Other, |(_, role)| *role)
+}
+
+/// Solo interesan las etiquetas propias y las de sistema que funcionan como carpetas.
+fn is_folder_label(label: &Value) -> bool {
+    let id = label["id"].as_str().unwrap_or_default();
+    label["type"].as_str() == Some("user") || SYSTEM_LABELS.iter().any(|(system, _)| *system == id)
+}
+
+fn folder_from_label(label: &Value) -> MailFolder {
+    let id = label["id"].as_str().unwrap_or_default();
+    let role = role_of_label(id);
+    let name = match role.label() {
+        Some(name) => name.to_string(),
+        None => imap::display_name(label["name"].as_str().unwrap_or(id), Some("/")),
+    };
+    MailFolder {
+        id: id.to_string(),
+        name,
+        role,
+        unread: label["messagesUnread"].as_u64().unwrap_or_default() as u32,
+        total: label["messagesTotal"].as_u64().unwrap_or_default() as u32,
+    }
+}
+
+fn message_from_metadata(folder_id: &str, value: &Value) -> MailMessage {
+    let id = value["id"].as_str().unwrap_or_default();
+    let mut header = String::new();
+    let mut has_content_type = false;
+    for item in value["payload"]["headers"].as_array().into_iter().flatten() {
+        if let (Some(name), Some(text)) = (item["name"].as_str(), item["value"].as_str()) {
+            has_content_type |= name.eq_ignore_ascii_case("Content-Type");
+            header.push_str(&format!("{name}: {text}\r\n"));
+        }
+    }
+    if !has_content_type && let Some(mime) = value["payload"]["mimeType"].as_str() {
+        header.push_str(&format!("Content-Type: {mime}\r\n"));
+    }
+    header.push_str("\r\n");
+
+    let labels = value["labelIds"].as_array();
+    let unread = labels.is_some_and(|labels| labels.iter().any(|label| label == "UNREAD"));
+    let mut message = imap::message_from_headers(format!("gmail-{folder_id}-{id}"), id, folder_id, header.as_bytes(), unread);
+    message.is_draft = labels.is_some_and(|labels| labels.iter().any(|label| label == "DRAFT"));
+    message.flagged = labels.is_some_and(|labels| labels.iter().any(|label| label == "STARRED"));
+    message.conversation_id = value["threadId"].as_str().unwrap_or_default().into();
+    message.labels = labels
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|label| label.starts_with("CATEGORY_") || *label == "IMPORTANT")
+        .map(str::to_string)
+        .collect();
+    message.preview = mail_parser::decoders::html::html_to_text(value["snippet"].as_str().unwrap_or_default())
+        .trim()
+        .to_string();
+    if message.date_epoch == 0 {
+        message.date_epoch = value["internalDate"]
+            .as_str()
+            .and_then(|millis| millis.parse::<i64>().ok())
+            .map_or(0, |millis| millis / 1000);
+    }
+    message
+}
+
+/// Aplica `work` a cada elemento con varias conexiones a la vez, conservando el orden.
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(&T) -> Result<R, String> + Sync,
+) -> Result<Vec<R>, String> {
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, Result<R, String>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..PARALLEL_REQUESTS.min(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            return done;
+                        };
+                        done.push((index, work(item)));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+struct Client {
+    base: String,
+    token: String,
+}
+
+impl Client {
+    fn new(base: &str, token: &str) -> Self {
+        Self { base: base.to_string(), token: token.to_string() }
+    }
+
+    fn for_account(account: &MailAccount) -> Result<Self, String> {
+        Ok(Self::new(GMAIL_BASE, &oauth::access_token(account)?))
+    }
+
+    fn get(&self, path: &str) -> Result<Value, String> {
+        self.get_url(&format!("{}{path}", self.base))
+    }
+
+    fn get_url(&self, url: &str) -> Result<Value, String> {
+        let mut response = https_agent()
+            .get(url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|error| error.to_string())?;
+        decode_response(status, &text)
+    }
+
+    fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let mut response = https_agent()
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().map_err(|error| error.to_string())?;
+        decode_response(status, &text)
+    }
+
+    fn change(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let url = format!("{}{path}", self.base);
+        let auth = format!("Bearer {}", self.token);
+        let result = match body {
+            Some(body) => https_agent()
+                .patch(&url)
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/json")
+                .send(body.to_string()),
+            None => {
+                debug_assert_eq!(method, "DELETE");
+                https_agent().delete(&url).header("Authorization", &auth).call()
+            }
+        };
+        let mut response = result.map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().map_err(|error| error.to_string())?;
+        decode_response(status, &text)
+    }
+
+    /// Recorre las paginas de una lista de las API de Google.
+    fn paged(&self, path: &str, field: &str) -> Result<Vec<Value>, String> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let mut items = Vec::new();
+        let mut token = String::new();
+        loop {
+            let page = if token.is_empty() {
+                self.get(path)?
+            } else {
+                self.get(&format!("{path}{separator}pageToken={}", encode(&token)))?
+            };
+            items.extend(page[field].as_array().cloned().unwrap_or_default());
+            match page["nextPageToken"].as_str() {
+                Some(next) if !next.is_empty() => token = next.to_string(),
+                _ => return Ok(items),
+            }
+        }
+    }
+
+    fn list_tasks(&self) -> Result<(Vec<TaskList>, Vec<TaskItem>), String> {
+        let mut lists = Vec::new();
+        let mut tasks = Vec::new();
+        for list in self.paged("/users/@me/lists?maxResults=100", "items")? {
+            let id = list["id"].as_str().unwrap_or_default().to_string();
+            let path = format!("/lists/{}/tasks?maxResults=100&showCompleted=true&showHidden=true", encode(&id));
+            let items = self.paged(&path, "items")?;
+            tasks.extend(items.iter().map(|item| task_from_json(&id, item)));
+            lists.push(TaskList { name: list["title"].as_str().unwrap_or_default().to_string(), id });
+        }
+        Ok((lists, tasks))
+    }
+
+    fn add_task(&self, list_id: &str, title: &str, due: Option<chrono::NaiveDate>) -> Result<TaskItem, String> {
+        let mut body = json!({"title": title});
+        if let Some(due) = due {
+            body["due"] = json!(format!("{due}T00:00:00.000Z"));
+        }
+        let created = self.post(&format!("/lists/{}/tasks", encode(list_id)), &body)?;
+        Ok(task_from_json(list_id, &created))
+    }
+
+    fn set_task_completed(&self, task: &TaskItem, completed: bool) -> Result<(), String> {
+        let status = if completed { "completed" } else { "needsAction" };
+        let path = format!("/lists/{}/tasks/{}", encode(&task.list_id), encode(&task.id));
+        self.change("PATCH", &path, Some(&json!({"status": status}))).map(drop)
+    }
+
+    fn delete_task(&self, task: &TaskItem) -> Result<(), String> {
+        let path = format!("/lists/{}/tasks/{}", encode(&task.list_id), encode(&task.id));
+        self.change("DELETE", &path, None).map(drop)
+    }
+
+    fn list_contacts(&self) -> Result<Vec<ContactCard>, String> {
+        let people = self.paged(
+            "/people/me/connections?pageSize=1000&personFields=names,emailAddresses,phoneNumbers,organizations",
+            "connections",
+        )?;
+        Ok(people.iter().map(contact_from_json).collect())
+    }
+
+    fn list_folders(&self) -> Result<Vec<MailFolder>, String> {
+        let labels = self.get("/labels")?;
+        let wanted: Vec<&Value> = labels["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|label| is_folder_label(label))
+            .take(MAX_LABELS)
+            .collect();
+        // La lista no trae contadores: hay que pedirlos etiqueta a etiqueta.
+        let mut folders = parallel_map(&wanted, |label| {
+            let id = label["id"].as_str().unwrap_or_default();
+            Ok(folder_from_label(&self.get(&format!("/labels/{}", encode(id)))?))
+        })?;
+        folders.push(MailFolder {
+            id: ARCHIVE_ID.to_string(),
+            name: FolderRole::Archive.label().unwrap_or_default().to_string(),
+            role: FolderRole::Archive,
+            ..MailFolder::default()
+        });
+        Ok(folders)
+    }
+
+    fn fetch_page(&self, folder: &MailFolder, offset: usize, limit: usize) -> Result<MessagePage, String> {
+        let selector = match folder.id.as_str() {
+            ARCHIVE_ID => format!("q={}", encode(ARCHIVE_QUERY)),
+            "SPAM" | "TRASH" => format!("labelIds={}&includeSpamTrash=true", folder.id),
+            id => format!("labelIds={}", encode(id)),
+        };
+        // La API pagina con testigos, no con posiciones. Cada pagina de ids es barata, asi que se
+        // avanza desde el principio y la app no tiene que guardar testigos entre sesiones.
+        let wanted = offset + limit;
+        let mut ids: Vec<String> = Vec::with_capacity(wanted);
+        let mut page_token = String::new();
+        let mut estimate = 0;
+        loop {
+            let size = (wanted - ids.len()).clamp(1, MAX_PAGE_SIZE);
+            let mut path = format!("/messages?maxResults={size}&{selector}");
+            if !page_token.is_empty() {
+                path.push_str(&format!("&pageToken={}", encode(&page_token)));
+            }
+            let page = self.get(&path)?;
+            estimate = estimate.max(page["resultSizeEstimate"].as_u64().unwrap_or_default() as usize);
+            ids.extend(
+                page["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["id"].as_str().map(str::to_string)),
+            );
+            page_token = page["nextPageToken"].as_str().unwrap_or_default().to_string();
+            if ids.len() >= wanted || page_token.is_empty() {
+                break;
+            }
+        }
+        let has_more = !page_token.is_empty();
+        let selected = ids.get(offset..).unwrap_or_default().to_vec();
+        let messages = parallel_map(&selected, |id| {
+            let value = self.fetch_metadata(id)?;
+            Ok(message_from_metadata(&folder.id, &value))
+        })?;
+        // El archivo no tiene contador: se estima, sin dejar de ofrecer la pagina siguiente.
+        let known = offset + messages.len();
+        let total = if folder.total > 0 {
+            folder.total as usize
+        } else if has_more {
+            estimate.max(known + 1)
+        } else {
+            known
+        };
+        Ok(MessagePage { messages, total: total as u32 })
+    }
+
+    fn fetch_metadata(&self, id: &str) -> Result<Value, String> {
+        let header_filter: String = HEADERS.iter().map(|name| format!("&metadataHeaders={name}")).collect();
+        self.get(&format!("/messages/{}?format=metadata{header_filter}", encode(id)))
+    }
+
+    fn fetch_conversation(&self, folders: &[MailFolder], anchor: &MailMessage) -> Result<Conversation, String> {
+        let metadata;
+        let thread_id = if anchor.conversation_id.is_empty() {
+            metadata = self.get(&format!("/messages/{}?format=minimal", encode(&anchor.remote_id)))?;
+            metadata["threadId"].as_str().filter(|id| !id.is_empty())
+                .ok_or("Gmail no devolvió el identificador de esta conversación.")?
+        } else {
+            &anchor.conversation_id
+        };
+        let header_filter: String = HEADERS.iter().map(|name| format!("&metadataHeaders={name}")).collect();
+        let thread = self.get(&format!("/threads/{}?format=metadata{header_filter}", encode(thread_id)))?;
+        if thread["id"].as_str() != Some(thread_id) {
+            return Err("Gmail devolvió una conversación distinta.".into());
+        }
+        let items = thread["messages"].as_array().ok_or("Gmail no devolvió los mensajes de la conversación.")?;
+        let messages = items.iter()
+            .filter(|item| item["id"].as_str().is_some_and(|id| !id.is_empty()))
+            .filter(|item| item["threadId"].as_str().is_none_or(|id| id == thread_id))
+            .filter(|item| !item["labelIds"].as_array().is_some_and(|labels| labels.iter().any(|label| label == "DRAFT")))
+            .map(|item| {
+                let mut message = message_from_metadata(search_folder(item, folders), item);
+                message.conversation_id = thread_id.to_string();
+                message
+            }).collect();
+        Ok(Conversation { messages, partial: false })
+    }
+
+    fn search_messages(&self, folders: &[MailFolder], query: &MailSearch, limit: usize) -> Result<ServerSearchPage, String> {
+        let expression = gmail_search_expression(query)?;
+        let page = self.get(&format!("/messages?maxResults={limit}&q={}", encode(&expression)))?;
+        let ids: Vec<_> = page["messages"].as_array().into_iter().flatten()
+            .filter_map(|item| item["id"].as_str().filter(|id| !id.is_empty()))
+            .take(limit).collect();
+        let messages = parallel_map(&ids, |id| {
+            let value = self.fetch_metadata(id)?;
+            let mut message = message_from_metadata(search_folder(&value, folders), &value);
+            if let Some(attachments) = query.attachments {
+                message.has_attachments = attachments;
+            }
+            Ok(message)
+        })?;
+        Ok(ServerSearchPage { messages: messages.into_iter().filter(|message| !message.id.is_empty()).collect(),
+            has_more: page["nextPageToken"].is_string(), ..ServerSearchPage::default() })
+    }
+
+    fn fetch_raw(&self, message: &MailMessage) -> Result<Vec<u8>, String> {
+        let value = self.get(&format!("/messages/{}?format=raw&fields=raw", encode(&message.remote_id)))?;
+        let raw = value["raw"].as_str().ok_or_else(|| "Gmail no devolvió el mensaje.".to_string())?;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(raw.trim_end_matches('='))
+            .map_err(|error| error.to_string())
+    }
+
+    fn modify(&self, message: &MailMessage, add: &[&str], remove: &[&str]) -> Result<(), String> {
+        let path = format!("/messages/{}/modify", encode(&message.remote_id));
+        self.post(&path, &json!({"addLabelIds": add, "removeLabelIds": remove})).map(drop)
+    }
+
+    fn set_read(&self, message: &MailMessage, read: bool) -> Result<(), String> {
+        if read {
+            self.modify(message, &[], &["UNREAD"])
+        } else {
+            self.modify(message, &["UNREAD"], &[])
+        }
+    }
+
+    fn move_message(&self, message: &MailMessage, target: &str) -> Result<(), String> {
+        let id = encode(&message.remote_id);
+        if target == "TRASH" {
+            return self.post(&format!("/messages/{id}/trash"), &json!({})).map(drop);
+        }
+        let source = message.folder_id.as_str();
+        if source == "TRASH" {
+            self.post(&format!("/messages/{id}/untrash"), &json!({}))?;
+        }
+        // Enviados y Borradores no son etiquetas que se puedan quitar, y el archivo no es etiqueta.
+        let removable = !matches!(source, ARCHIVE_ID | "TRASH" | "SENT" | "DRAFT");
+        let remove: &[&str] = if removable { &[source] } else { &[] };
+        let add: &[&str] = if target == ARCHIVE_ID { &[] } else { &[target] };
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        self.modify(message, add, remove)
+    }
+
+    fn apply_queued_move(&self, message: &MailMessage, target: &MailFolder) -> Result<Option<MailMessage>, QueuedMoveError> {
+        if matches!(target.id.as_str(), "SENT" | "DRAFT")
+            || (target.id == ARCHIVE_ID && matches!(message.folder_id.as_str(), "SENT" | "DRAFT"))
+        {
+            return Err(QueuedMoveError::Review("Gmail reserva las etiquetas de Enviados y Borradores.".into()));
+        }
+        if target.id == ARCHIVE_ID {
+            let id = encode(&message.remote_id);
+            if message.folder_id == "TRASH" {
+                self.post(&format!("/messages/{id}/untrash"), &json!({})).map_err(QueuedMoveError::Review)?;
+            }
+            let mut remove = vec!["INBOX"];
+            if !matches!(message.folder_id.as_str(), "INBOX" | "TRASH" | ARCHIVE_ID) {
+                remove.push(&message.folder_id);
+            }
+            self.modify(message, &[], &remove).map_err(QueuedMoveError::Review)?;
+        } else {
+            self.move_message(message, &target.id).map_err(QueuedMoveError::Review)?;
+        }
+        Ok(Some(relocated_message(message, &target.id,
+            format!("gmail-{}-{}", target.id, message.remote_id), message.remote_id.clone())))
+    }
+
+    fn send_raw(&self, raw: &[u8]) -> Result<(), String> {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        self.post("/messages/send", &json!({"raw": encoded})).map(drop)
+    }
+}
+
+fn decode_response(status: u16, text: &str) -> Result<Value, String> {
+    let value: Value = serde_json::from_str(text).unwrap_or_default();
+    match status {
+        200..=299 => Ok(value),
+        401 => Err("La sesión de Google ha caducado. Vuelve a iniciar sesión en Cuentas.".to_string()),
+        _ => Err(value["error"]["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Google devolvió HTTP {status}."))),
+    }
+}
+
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graph::tests::fake_graph;
+    use super::*;
+
+    #[test]
+    fn conversation_gets_thread_headers_and_keeps_sent_and_inbox_labels() {
+        let (base, log) = fake_graph(|request| {
+            let body = if request.path.contains("/messages/first?") {
+                json!({"threadId":"t/1"})
+            } else {
+                json!({"id":"t/1", "messages":[
+                    {"id":"first", "labelIds":["INBOX","Label_7","UNREAD"], "payload":{"headers":[{"name":"Subject","value":"Acta"}]}},
+                    {"id":"reply", "threadId":"t/1", "labelIds":["SENT"], "internalDate":"10000",
+                     "payload":{"headers":[{"name":"Content-Type","value":"multipart/mixed; boundary=a"}]}},
+                    {"id":"draft", "labelIds":["DRAFT"]},
+                ]})
+            };
+            (200, body.to_string())
+        });
+        let anchor = MailMessage { remote_id: "first".into(), ..MailMessage::default() };
+        let result = Client::new(&base, "token").fetch_conversation(&[], &anchor).unwrap();
+        assert_eq!(result.messages.len(), 2);
+        assert_eq!(result.messages[0].id, "gmail-INBOX-first");
+        assert_eq!(result.messages[0].conversation_id, "t/1");
+        assert!(result.messages[0].unread);
+        assert_eq!(result.messages[1].id, "gmail-SENT-reply");
+        assert_eq!(result.messages[1].date_epoch, 10);
+        assert!(result.messages[1].has_attachments);
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].path.ends_with("/messages/first?format=minimal"));
+        assert!(log[1].path.contains("/threads/t%2F1?format=metadata"));
+    }
+
+    #[test]
+    fn queued_archive_removes_the_source_label_and_inbox_from_the_same_message() {
+        let (base, log) = fake_graph(|_| (200, "{}".into()));
+        let message = MailMessage { id: "gmail-Label_7-g42".into(), remote_id: "g42".into(),
+            folder_id: "Label_7".into(), ..MailMessage::default() };
+        let archive = MailFolder { id: ARCHIVE_ID.into(), ..MailFolder::default() };
+        let moved = Client::new(&base, "token").apply_queued_move(&message, &archive).unwrap().unwrap();
+        assert_eq!(moved.id, format!("gmail-{ARCHIVE_ID}-g42"));
+        assert_eq!(moved.remote_id, "g42");
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].path.ends_with("/messages/g42/modify"));
+        let body: Value = serde_json::from_str(&log[0].body).unwrap();
+        assert_eq!(body["removeLabelIds"], json!(["INBOX", "Label_7"]));
+    }
+
+    #[test]
+    fn server_search_sends_gmail_query_and_returns_the_real_label_and_message_id() {
+        let (base, log) = fake_graph(|request| {
+            if request.path.contains("/messages?") {
+                (200, json!({"messages":[{"id":"g42"}], "nextPageToken":"resto"}).to_string())
+            } else {
+                (200, json!({"id":"g42","threadId":"t1","labelIds":["Label_7","UNREAD"],
+                    "payload":{"headers":[{"name":"Subject","value":"Acta anual"}]}}).to_string())
+            }
+        });
+        let folders = [MailFolder { id: "Label_7".into(), name: "Proyectos".into(), ..MailFolder::default() }];
+        let query = MailSearch::remote("cuenta:trabajo asunto:\"Acta anual\" adjunto:acta.pdf", false).unwrap();
+        let result = Client::new(&base, "token").search_messages(&folders, &query, 25).unwrap();
+        assert!(result.has_more);
+        assert_eq!(result.messages[0].folder_id, "Label_7");
+        assert_eq!(result.messages[0].id, "gmail-Label_7-g42");
+        assert_eq!(result.messages[0].conversation_id, "t1");
+        assert!(result.messages[0].has_attachments);
+        let requests = log.lock().unwrap();
+        assert!(requests[0].path.contains("q=subject%3A%22Acta%20anual%22%20filename%3A%22acta.pdf%22%20has%3Aattachment"));
+        assert!(!requests[0].path.contains("trabajo"));
+        assert!(requests[1].path.contains("/messages/g42?format=metadata"));
+    }
+
+    #[test]
+    fn google_tasks_walk_their_pages_and_changes_use_the_right_status() {
+        let (base, log) = crate::connectors::graph::tests::fake_graph(|request| {
+            let body = if request.path.contains("/users/@me/lists") {
+                json!({"items": [{"id": "l1", "title": "Mis tareas"}]})
+            } else if request.method == "POST" {
+                json!({"id": "9", "title": "Nueva", "status": "needsAction"})
+            } else if request.method != "GET" {
+                json!({})
+            } else if request.path.contains("pageToken=p2") {
+                json!({"items": [{"id": "2", "title": "Segunda", "status": "completed"}]})
+            } else {
+                json!({"nextPageToken": "p2", "items": [{"id": "1", "title": "Primera", "status": "needsAction"}]})
+            };
+            (200, body.to_string())
+        });
+        let client = Client::new(&base, "t");
+        let (lists, tasks) = client.list_tasks().expect("tareas");
+        assert_eq!(lists[0].name, "Mis tareas");
+        assert_eq!(tasks.len(), 2);
+        assert!(!tasks[0].completed && tasks[1].completed);
+        let created = client.add_task("l1", "Nueva", chrono::NaiveDate::from_ymd_opt(2026, 11, 12)).expect("creada");
+        assert!(log.lock().expect("log").iter().any(|request| request.method == "POST" && request.body.contains("2026-11-12T00:00:00.000Z")));
+        assert_eq!(created.id, "9");
+        client.set_task_completed(&created, false).expect("pendiente");
+        client.delete_task(&created).expect("borrada");
+        let requests = log.lock().expect("log");
+        let patch = requests.iter().find(|request| request.method == "PATCH").expect("cambio");
+        assert!(patch.path.ends_with("/lists/l1/tasks/9"));
+        assert!(patch.body.contains("needsAction"));
+        assert!(requests.iter().any(|request| request.method == "DELETE" && request.path.ends_with("/lists/l1/tasks/9")));
+    }
+
+    #[test]
+    fn google_contacts_keep_what_the_person_has() {
+        let (base, _) = crate::connectors::graph::tests::fake_graph(|_| {
+            (200, json!({"connections": [
+                {
+                    "resourceName": "people/1",
+                    "names": [{"displayName": "Ana"}],
+                    "organizations": [{"name": "ACME"}],
+                    "emailAddresses": [{"value": "ana@example.com"}, {"value": "a@example.com"}],
+                    "phoneNumbers": [{"value": "111"}],
+                },
+                {"resourceName": "people/2"},
+            ]}).to_string())
+        });
+        let contacts = Client::new(&base, "t").list_contacts().expect("contactos");
+        assert_eq!(contacts[0].name, "Ana");
+        assert_eq!(contacts[0].company, "ACME");
+        assert_eq!(contacts[0].emails.len(), 2);
+        assert_eq!(contacts[0].phones, ["111"]);
+        assert_eq!(contacts[1].name, "");
+    }
+
+    fn metadata(id: &str, unread: bool) -> Value {
+        let labels = if unread { json!(["INBOX", "UNREAD"]) } else { json!(["INBOX"]) };
+        json!({
+            "id": id,
+            "labelIds": labels,
+            "snippet": "Hola &amp; adi\u{f3}s",
+            "internalDate": "1700000000000",
+            "payload": {
+                "mimeType": "multipart/mixed",
+                "headers": [
+                    {"name": "From", "value": "Ana Ruiz <ana@example.com>"},
+                    {"name": "To", "value": "yo@example.com"},
+                    {"name": "Subject", "value": format!("Asunto {id}")},
+                    {"name": "Message-ID", "value": format!("<{id}@example.com>")}
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn folders_keep_system_and_own_labels_only() {
+        let (base, log) = fake_graph(|request| {
+            if request.path.ends_with("/labels") {
+                return (200, json!({"labels": [
+                    {"id": "INBOX", "name": "INBOX", "type": "system"},
+                    {"id": "SPAM", "name": "SPAM", "type": "system"},
+                    {"id": "CATEGORY_PROMOTIONS", "name": "CATEGORY_PROMOTIONS", "type": "system"},
+                    {"id": "UNREAD", "name": "UNREAD", "type": "system"},
+                    {"id": "Label_1", "name": "Clientes/awin", "type": "user"}
+                ]}).to_string());
+            }
+            let id = request.path.rsplit('/').next().unwrap_or_default();
+            let name = if id == "Label_1" { "Clientes/awin" } else { id };
+            (200, json!({"id": id, "name": name, "messagesUnread": 2, "messagesTotal": 9}).to_string())
+        });
+        let folders = Client::new(&base, "t").list_folders().expect("carpetas");
+        let names: Vec<&str> = folders.iter().map(|folder| folder.name.as_str()).collect();
+        assert_eq!(names, ["Bandeja de entrada", "Spam", "Awin", "Archivo"]);
+        assert_eq!(folders[0].role, FolderRole::Inbox);
+        assert_eq!(folders[1].role, FolderRole::Junk);
+        assert_eq!((folders[0].unread, folders[0].total), (2, 9));
+        assert_eq!(folders[3].role, FolderRole::Archive);
+        assert!(log.lock().expect("log")[0].headers.iter().any(|header| header == "authorization: Bearer t" || header == "Authorization: Bearer t"));
+    }
+
+    #[test]
+    fn pages_skip_to_the_offset_and_keep_their_order() {
+        let (base, log) = fake_graph(|request| {
+            if request.path.contains("/messages?") {
+                return if request.path.contains("pageToken=sig") {
+                    (200, json!({"messages": [{"id": "m3"}, {"id": "m4"}], "resultSizeEstimate": 4}).to_string())
+                } else {
+                    (200, json!({"messages": [{"id": "m1"}, {"id": "m2"}], "nextPageToken": "sig", "resultSizeEstimate": 4}).to_string())
+                };
+            }
+            let id = request.path.split("/messages/").nth(1).unwrap_or_default().split('?').next().unwrap_or_default();
+            (200, metadata(id, id == "m4").to_string())
+        });
+        let folder = MailFolder { id: "INBOX".to_string(), total: 4, ..MailFolder::default() };
+        let page = Client::new(&base, "t").fetch_page(&folder, 2, 2).expect("pagina");
+        assert_eq!(page.total, 4);
+        let ids: Vec<&str> = page.messages.iter().map(|message| message.remote_id.as_str()).collect();
+        assert_eq!(ids, ["m3", "m4"]);
+        let last = &page.messages[1];
+        assert!(last.unread);
+        assert!(!page.messages[0].unread);
+        assert_eq!(last.id, "gmail-INBOX-m4");
+        assert_eq!(last.subject, "Asunto m4");
+        assert_eq!(last.preview, "Hola & adi\u{f3}s");
+        assert_eq!(last.date_epoch, 1_700_000_000);
+        assert_eq!(last.message_id, "<m4@example.com>");
+        assert!(last.sender.contains("Ana Ruiz"));
+        assert!(last.has_attachments);
+        let requests = log.lock().expect("log");
+        assert!(requests[0].path.contains("labelIds=INBOX"));
+    }
+
+    #[test]
+    fn archive_is_a_query_and_estimates_its_total() {
+        let (base, log) = fake_graph(|request| {
+            if request.path.contains("/messages?") {
+                (200, json!({"messages": [{"id": "m1"}], "nextPageToken": "x", "resultSizeEstimate": 201}).to_string())
+            } else {
+                (200, metadata("m1", false).to_string())
+            }
+        });
+        let folder = MailFolder { id: ARCHIVE_ID.to_string(), role: FolderRole::Archive, ..MailFolder::default() };
+        let page = Client::new(&base, "t").fetch_page(&folder, 0, 1).expect("pagina");
+        assert_eq!(page.total, 201);
+        assert!(log.lock().expect("log")[0].path.contains("q=-in%3Ainbox"));
+    }
+
+    #[test]
+    fn raw_message_is_decoded_and_parsed() {
+        let raw = "From: Ana <ana@example.com>\r\nSubject: Hola\r\nContent-Type: text/html\r\n\r\n<b>hola</b>";
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        let (base, _) = fake_graph(move |_| (200, json!({"raw": encoded}).to_string()));
+        let message = MailMessage { remote_id: "m1".to_string(), ..MailMessage::default() };
+        let body = imap::parse_body(&Client::new(&base, "t").fetch_raw(&message).expect("raw"));
+        assert_eq!(body.html.as_deref(), Some("<b>hola</b>"));
+    }
+
+    fn bodies_after(action: impl FnOnce(&Client)) -> Vec<(String, Value)> {
+        let (base, log) = fake_graph(|_| (200, "{}".to_string()));
+        action(&Client::new(&base, "t"));
+        log.lock()
+            .expect("log")
+            .iter()
+            .map(|request| (request.path.replace("/v1.0", ""), serde_json::from_str(&request.body).unwrap_or_default()))
+            .collect()
+    }
+
+    #[test]
+    fn moving_translates_to_labels() {
+        let message = |folder: &str| MailMessage { remote_id: "m1".to_string(), folder_id: folder.to_string(), ..MailMessage::default() };
+
+        let trash = bodies_after(|client| client.move_message(&message("INBOX"), "TRASH").expect("papelera"));
+        assert_eq!(trash[0].0, "/messages/m1/trash");
+
+        let archive = bodies_after(|client| client.move_message(&message("INBOX"), ARCHIVE_ID).expect("archivo"));
+        assert_eq!(archive[0].1, json!({"addLabelIds": [], "removeLabelIds": ["INBOX"]}));
+
+        let restore = bodies_after(|client| client.move_message(&message("TRASH"), "INBOX").expect("restaurar"));
+        assert_eq!(restore[0].0, "/messages/m1/untrash");
+        assert_eq!(restore[1].1, json!({"addLabelIds": ["INBOX"], "removeLabelIds": []}));
+
+        let from_archive = bodies_after(|client| client.move_message(&message(ARCHIVE_ID), "INBOX").expect("volver"));
+        assert_eq!(from_archive[0].1, json!({"addLabelIds": ["INBOX"], "removeLabelIds": []}));
+
+        let read = bodies_after(|client| client.set_read(&message("INBOX"), true).expect("leido"));
+        assert_eq!(read[0].1, json!({"addLabelIds": [], "removeLabelIds": ["UNREAD"]}));
+    }
+
+    #[test]
+    fn hidden_copies_reach_the_api_in_the_raw_message() {
+        let raw = raw_with_bcc(b"From: a@b.c\r\n\r\nhola".to_vec(), "Oculto <o@e.net>, otro@e.net");
+        assert!(String::from_utf8_lossy(&raw).starts_with("Bcc: o@e.net, otro@e.net\r\nFrom: a@b.c"));
+        assert_eq!(raw_with_bcc(b"x".to_vec(), " "), b"x");
+
+        let sent = bodies_after(|client| client.send_raw(b"hola?>").expect("envio"));
+        assert_eq!(sent[0].0, "/messages/send");
+        let encoded = sent[0].1["raw"].as_str().expect("raw");
+        assert!(!encoded.contains(['+', '/', '=']), "base64url sin relleno");
+    }
+
+    #[test]
+    fn errors_are_explained() {
+        assert!(decode_response(401, "{}").unwrap_err().contains("Vuelve a iniciar sesión"));
+        assert_eq!(decode_response(403, r#"{"error":{"message":"Insufficient"}}"#).unwrap_err(), "Insufficient");
+        assert!(decode_response(500, "no json").unwrap_err().contains("500"));
+    }
+}

@@ -1,0 +1,19 @@
+Microsoft::UI::Xaml::Controls::MenuFlyout::CreateInstance
+Microsoft::UI::Xaml::Controls::IMenuFlyout::get_Items
+Microsoft::UI::Xaml::Controls::MenuFlyoutItem::CreateInstance
+Microsoft::UI::Xaml::Controls::IMenuFlyoutItem::{put_Text, put_Icon, Click, put_KeyboardAcceleratorTextOverride}
+Microsoft::UI::Xaml::Controls::MenuFlyoutSubItem::CreateInstance
+Microsoft::UI::Xaml::Controls::IMenuFlyoutSubItem::{get_Items, put_Text, put_Icon}
+Microsoft::UI::Xaml::Controls::MenuFlyoutSeparator::CreateInstance
+Microsoft::UI::Xaml::Controls::FontIcon::CreateInstance
+Microsoft::UI::Xaml::Controls::IFontIcon::{put_Glyph, put_FontSize}
+Microsoft::UI::Xaml::Controls::IIconElement::put_Foreground
+Microsoft::UI::Xaml::Controls::IControl::put_IsEnabled
+Microsoft::UI::Xaml::Controls::Primitives::IFlyoutBase::{ShowAtWithOptions, put_Placement, Closed}
+Microsoft::UI::Xaml::Controls::Primitives::FlyoutShowOptions::CreateInstance
+Microsoft::UI::Xaml::Controls::Primitives::IFlyoutShowOptions::{put_Position, put_Placement}
+Microsoft::UI::Xaml::Controls::Primitives::FlyoutPlacementMode
+Microsoft::UI::Xaml::Media::SolidColorBrush::CreateInstanceWithColor
+Microsoft::UI::Xaml::IUIElement::{TransformToVisual, get_XamlRoot}
+Microsoft::UI::Xaml::Media::IGeneralTransform::TransformPoint
+Microsoft::UI::Xaml::IXamlRoot::get_RasterizationScale

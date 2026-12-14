@@ -1,0 +1,521 @@
+//! Fachada comun: la interfaz pide operaciones de correo sin saber que protocolo hay detras.
+
+pub mod gmail;
+pub mod graph;
+pub mod imap;
+pub mod oauth;
+pub mod smtp;
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use crate::model::{
+    AccountProvider, CalendarEvent, CalendarInfo, ContactCard, Draft, FolderRole, MailAccount, MailFolder, MailMessage, NewEvent, TaskItem, TaskList,
+    MessageBody,
+};
+use crate::presets;
+use crate::services;
+use crate::services::mail_search::MailSearch;
+use crate::storage;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MessagePage {
+    pub messages: Vec<MailMessage>,
+    pub total: u32,
+}
+
+#[derive(Default)]
+pub struct ServerSearchPage {
+    pub messages: Vec<MailMessage>,
+    pub has_more: bool,
+    pub skipped_folders: usize,
+}
+
+#[derive(Default)]
+pub struct Conversation {
+    pub messages: Vec<MailMessage>,
+    pub partial: bool,
+}
+
+pub fn fetch_conversation(
+    account: &MailAccount,
+    folders: &[MailFolder],
+    anchor: &MailMessage,
+    references: &[String],
+    canceled: impl Fn() -> bool,
+) -> Result<Conversation, String> {
+    let result = match account.provider {
+        AccountProvider::Microsoft365 => graph::fetch_conversation(account, folders, anchor, canceled),
+        AccountProvider::Gmail => gmail::fetch_conversation(account, folders, anchor),
+        AccountProvider::ImapSmtp => imap::fetch_conversation(account, folders, anchor, references, canceled),
+    };
+    explain(account, result)
+}
+
+pub fn search_messages(
+    account: &MailAccount,
+    folders: &[MailFolder],
+    query: &MailSearch,
+    limit: usize,
+    canceled: impl Fn() -> bool,
+) -> Result<ServerSearchPage, String> {
+    let result = match account.provider {
+        AccountProvider::Microsoft365 => graph::search_messages(account, folders, query, limit),
+        AccountProvider::Gmail => gmail::search_messages(account, folders, query, limit),
+        AccountProvider::ImapSmtp => imap::search_messages(account, folders, query, limit, canceled),
+    };
+    explain(account, result)
+}
+
+/// Secretos de esta sesion: conservan las credenciales de cuentas que no las recuerdan en disco.
+static SESSION_SECRETS: OnceLock<Mutex<HashMap<String, storage::AccountSecrets>>> = OnceLock::new();
+
+fn session_secrets() -> std::sync::MutexGuard<'static, HashMap<String, storage::AccountSecrets>> {
+    SESSION_SECRETS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn remember_session_password(account_id: &str, password: &str) {
+    session_secrets()
+        .entry(account_id.to_string())
+        .or_default()
+        .imap_smtp_password = password.to_string();
+}
+
+pub fn password_for(account: &MailAccount) -> Result<String, String> {
+    if let Some(secrets) = session_secrets().get(&account.id)
+        && !secrets.imap_smtp_password.is_empty()
+    {
+        return Ok(secrets.imap_smtp_password.clone());
+    }
+    let stored = storage::load_account_secrets(&account.id)?.imap_smtp_password;
+    if stored.is_empty() {
+        Err(format!(
+            "Falta la contraseña de {}. Escríbela en Cuentas.",
+            account.label()
+        ))
+    } else {
+        Ok(stored)
+    }
+}
+
+pub fn refresh_token_for(account: &MailAccount) -> Result<String, String> {
+    if let Some(secrets) = session_secrets().get(&account.id)
+        && !secrets.microsoft_refresh_token.is_empty()
+    {
+        return Ok(secrets.microsoft_refresh_token.clone());
+    }
+    let stored = storage::load_account_secrets(&account.id)?.microsoft_refresh_token;
+    if stored.is_empty() {
+        Err(format!(
+            "{} no ha iniciado sesión. Pulsa Iniciar sesión en Cuentas.",
+            account.label()
+        ))
+    } else {
+        Ok(stored)
+    }
+}
+
+/// Microsoft rota el refresh token: el nuevo debe sustituir al anterior. Google no devuelve ninguno
+/// al renovar, y entonces se conserva el que hay.
+pub fn store_refresh_token(account: &MailAccount, refresh_token: &str) -> Result<(), String> {
+    if refresh_token.trim().is_empty() {
+        return Ok(());
+    }
+    session_secrets()
+        .entry(account.id.clone())
+        .or_default()
+        .microsoft_refresh_token = refresh_token.to_string();
+    if account.remember_credentials {
+        storage::save_microsoft_refresh_token(&account.id, refresh_token)?;
+    }
+    Ok(())
+}
+
+pub fn has_credentials(account: &MailAccount) -> bool {
+    match account.provider {
+        AccountProvider::ImapSmtp => password_for(account).is_ok(),
+        AccountProvider::Microsoft365 | AccountProvider::Gmail => refresh_token_for(account).is_ok(),
+    }
+}
+
+/// Olvida conexiones y tokens en memoria tras editar o borrar una cuenta.
+pub fn forget_connections(account_id: &str) {
+    imap::forget(account_id);
+    oauth::forget(account_id);
+}
+
+pub fn forget_session_secrets(account_id: &str) {
+    session_secrets().remove(account_id);
+}
+
+fn explain<T>(account: &MailAccount, result: Result<T, String>) -> Result<T, String> {
+    result.map_err(|error| presets::with_hint(account, error))
+}
+
+pub fn list_folders(account: &MailAccount) -> Result<Vec<MailFolder>, String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::list_folders(account),
+        AccountProvider::Microsoft365 => graph::list_folders(account),
+        AccountProvider::Gmail => gmail::list_folders(account),
+    };
+    explain(account, result).map(sort_folders)
+}
+
+fn sort_folders(mut folders: Vec<MailFolder>) -> Vec<MailFolder> {
+    folders.sort_by(|a, b| {
+        a.role
+            .sort_rank()
+            .cmp(&b.role.sort_rank())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    folders
+}
+
+pub fn fetch_messages(
+    account: &MailAccount,
+    folder: &MailFolder,
+    offset: u32,
+    limit: u32,
+) -> Result<MessagePage, String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::fetch_page(account, &folder.id, offset, limit),
+        AccountProvider::Microsoft365 => graph::fetch_page(account, folder, offset, limit),
+        AccountProvider::Gmail => gmail::fetch_page(account, folder, offset, limit),
+    };
+    explain(account, result)
+}
+
+pub fn refresh_imap(
+    account: &MailAccount,
+    folder: &MailFolder,
+    limit: u32,
+    cached: &[MailMessage],
+) -> Result<MessagePage, String> {
+    explain(account, imap::refresh_page(account, &folder.id, limit, cached))
+}
+
+pub fn fetch_body(account: &MailAccount, message: &MailMessage) -> Result<MessageBody, String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::fetch_body(account, message),
+        AccountProvider::Microsoft365 => graph::fetch_body(account, message),
+        AccountProvider::Gmail => gmail::fetch_body(account, message),
+    };
+    explain(account, result)
+}
+
+pub fn fetch_raw(account: &MailAccount, message: &MailMessage) -> Result<Vec<u8>, String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::fetch_raw(account, message),
+        AccountProvider::Microsoft365 => graph::fetch_raw(account, message),
+        AccountProvider::Gmail => gmail::fetch_raw(account, message),
+    };
+    explain(account, result)
+}
+
+pub fn read_eml(raw: &[u8]) -> Result<(MailMessage, MessageBody), String> {
+    let headers = mail_parser::MessageParser::default().parse_headers(raw)
+        .ok_or("El archivo no contiene un mensaje de correo válido.")?;
+    if headers.headers().is_empty() {
+        return Err("El archivo no contiene cabeceras de correo.".into());
+    }
+    let message = imap::message_from_headers(String::new(), "", "", raw, false);
+    let mut body = imap::parse_body(raw);
+    body.html = None;
+    body.has_remote_images = false;
+    Ok((message, body))
+}
+
+pub fn download_attachment(
+    account: &MailAccount,
+    message: &MailMessage,
+    attachment_id: &str,
+) -> Result<Vec<u8>, String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::download_attachment(account, message, attachment_id),
+        AccountProvider::Microsoft365 => graph::download_attachment(account, message, attachment_id),
+        AccountProvider::Gmail => gmail::download_attachment(account, message, attachment_id),
+    };
+    explain(account, result)
+}
+
+pub fn set_read(account: &MailAccount, message: &MailMessage, read: bool) -> Result<(), String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::set_read(account, message, read),
+        AccountProvider::Microsoft365 => graph::set_read(account, message, read),
+        AccountProvider::Gmail => gmail::set_read(account, message, read),
+    };
+    explain(account, result)
+}
+
+/// Pone o quita la marca de seguimiento en el servidor.
+pub fn set_flagged(account: &MailAccount, message: &MailMessage, flagged: bool) -> Result<(), String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::set_flagged(account, message, flagged),
+        AccountProvider::Microsoft365 => graph::set_flagged(account, message, flagged),
+        AccountProvider::Gmail => gmail::set_flagged(account, message, flagged),
+    };
+    explain(account, result)
+}
+
+pub fn move_message(
+    account: &MailAccount,
+    message: &MailMessage,
+    target: &MailFolder,
+) -> Result<(), String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::move_message(account, message, &target.id),
+        AccountProvider::Microsoft365 => graph::move_message(account, message, &target.id),
+        AccountProvider::Gmail => gmail::move_message(account, message, &target.id),
+    };
+    explain(account, result)
+}
+
+#[derive(Debug)]
+pub enum QueuedMoveError {
+    Retry(String),
+    Review(String),
+}
+
+pub fn apply_queued_move(
+    account: &MailAccount,
+    message: &MailMessage,
+    target: &MailFolder,
+) -> Result<Option<MailMessage>, QueuedMoveError> {
+    match account.provider {
+        AccountProvider::Microsoft365 => graph::apply_queued_move(account, message, target),
+        AccountProvider::Gmail => gmail::apply_queued_move(account, message, target),
+        AccountProvider::ImapSmtp => imap::apply_queued_move(account, message, target),
+    }
+}
+
+fn relocated_message(message: &MailMessage, folder: &str, id: String, remote_id: String) -> MailMessage {
+    MailMessage {
+        id,
+        remote_id,
+        folder_id: folder.to_string(),
+        pending_folder_id: None,
+        offline_move_placeholder: false,
+        // El mensaje confirmado podría estar fuera de las páginas descargadas de su destino.
+        found_by_search: true,
+        ..message.clone()
+    }
+}
+
+pub fn delete_permanently(account: &MailAccount, message: &MailMessage) -> Result<(), String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::delete_permanently(account, message),
+        AccountProvider::Microsoft365 => graph::delete_permanently(account, message),
+        // Exigiria el acceso total a la cuenta, que no se pide. Gmail la vacia solo.
+        AccountProvider::Gmail => Err("Gmail borra por sí mismo lo que lleva 30 días en la papelera.".to_string()),
+    };
+    explain(account, result)
+}
+
+/// Envia el borrador. `Ok` lleva un aviso si el mensaje salio pero no se pudo archivar en Enviados.
+pub fn send(
+    account: &MailAccount,
+    draft: &Draft,
+    folders: &[MailFolder],
+) -> Result<Option<String>, String> {
+    if !draft.recipient_valid() {
+        return Err("Completa un destinatario válido antes de enviar.".to_string());
+    }
+    match account.provider {
+        // Gmail guarda la copia en Enviados por si mismo.
+        AccountProvider::Gmail => explain(account, gmail::send(account, draft)).map(|()| {
+            draft.delivery_receipt.then(|| {
+                "Gmail no ofrece confirmación de entrega: puede que no llegue ningún aviso.".to_string()
+            })
+        }),
+        AccountProvider::Microsoft365 => {
+            // Exchange guarda la copia en Enviados por si mismo.
+            explain(account, graph::send(account, draft)).map(|()| None)
+        }
+        AccountProvider::ImapSmtp => {
+            let password = password_for(account)?;
+            let (raw, warning) = explain(account, smtp::send(account, &password, draft))?;
+            if provider_saves_sent_copy(account) {
+                return Ok(warning);
+            }
+            let Some(sent) = services::folder_with_role(folders, FolderRole::Sent) else {
+                return Ok(Some(
+                    "No se encontró la carpeta Enviados: no se guardó copia.".to_string(),
+                ));
+            };
+            Ok(imap::append_sent(account, &sent.id, &raw)
+                .err()
+                .map(|error| format!("No se pudo guardar copia en Enviados: {error}"))
+                .or(warning))
+        }
+    }
+}
+
+/// Estos servidores copian lo enviado por SMTP; subirlo otra vez lo duplicaria.
+fn provider_saves_sent_copy(account: &MailAccount) -> bool {
+    let host = account.smtp_host.to_ascii_lowercase();
+    host.ends_with("gmail.com") || host.ends_with("googlemail.com")
+}
+
+/// Prueba la configuracion escrita en el formulario, antes de guardarla.
+pub fn test_imap(account: &MailAccount, password: &str) -> Result<String, String> {
+    explain(account, imap::test_connection(account, password))
+}
+
+pub fn test_smtp(account: &MailAccount, password: &str) -> Result<String, String> {
+    explain(account, smtp::test_connection(account, password))
+}
+
+/// Datos de la persona que acaba de iniciar sesion.
+pub fn fetch_profile(account: &MailAccount, access_token: &str) -> Result<graph::Profile, String> {
+    let result = match account.provider {
+        AccountProvider::Gmail => gmail::fetch_profile(access_token),
+        _ => graph::fetch_profile(access_token),
+    };
+    explain(account, result)
+}
+
+pub fn supports_tasks_and_contacts(account: &MailAccount) -> bool {
+    account.provider != AccountProvider::ImapSmtp && !account.shared_mailbox
+}
+
+/// De un buzon compartido solo se pide permiso para el correo.
+pub fn supports_calendar(account: &MailAccount) -> bool {
+    account.provider == AccountProvider::Microsoft365 && !account.shared_mailbox
+}
+
+pub fn check_shared_mailbox(account: &MailAccount, access_token: &str) -> Result<(), String> {
+    explain(account, graph::check_shared_mailbox(account, access_token))
+}
+
+const NO_TASKS_OR_CONTACTS: &str = "Esta cuenta no sincroniza tareas ni contactos.";
+
+pub fn list_tasks(account: &MailAccount) -> Result<(Vec<TaskList>, Vec<TaskItem>), String> {
+    oauth::require_tasks_and_contacts(account)?;
+    explain(account, match account.provider {
+        AccountProvider::Microsoft365 => graph::list_tasks(account),
+        AccountProvider::Gmail => gmail::list_tasks(account),
+        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
+    })
+}
+
+pub fn add_task(
+    account: &MailAccount,
+    list_id: &str,
+    title: &str,
+    due: Option<chrono::NaiveDate>,
+) -> Result<TaskItem, String> {
+    explain(account, match account.provider {
+        AccountProvider::Microsoft365 => graph::add_task(account, list_id, title, due),
+        AccountProvider::Gmail => gmail::add_task(account, list_id, title, due),
+        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
+    })
+}
+
+pub fn set_task_completed(account: &MailAccount, task: &TaskItem, completed: bool) -> Result<(), String> {
+    explain(account, match account.provider {
+        AccountProvider::Microsoft365 => graph::set_task_completed(account, task, completed),
+        AccountProvider::Gmail => gmail::set_task_completed(account, task, completed),
+        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
+    })
+}
+
+pub fn delete_task(account: &MailAccount, task: &TaskItem) -> Result<(), String> {
+    explain(account, match account.provider {
+        AccountProvider::Microsoft365 => graph::delete_task(account, task),
+        AccountProvider::Gmail => gmail::delete_task(account, task),
+        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
+    })
+}
+
+pub fn list_contacts(account: &MailAccount) -> Result<Vec<ContactCard>, String> {
+    oauth::require_tasks_and_contacts(account)?;
+    explain(account, match account.provider {
+        AccountProvider::Microsoft365 => graph::list_contacts(account),
+        AccountProvider::Gmail => gmail::list_contacts(account),
+        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
+    })
+}
+
+/// Foto de un contacto sincronizado. Solo las cuentas de Microsoft la ofrecen.
+pub fn contact_photo(account: &MailAccount, contact_id: &str) -> Result<Option<Vec<u8>>, String> {
+    match account.provider {
+        AccountProvider::Microsoft365 => graph::contact_photo(account, contact_id),
+        _ => Ok(None),
+    }
+}
+
+/// Calendarios de la cuenta y eventos entre dos dias, el ultimo excluido. Solo Microsoft: Google
+/// Calendar necesitaria otro permiso de Google y las cuentas IMAP no traen calendario (CalDAV).
+pub fn calendar_range(
+    account: &MailAccount,
+    first: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+) -> Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String> {
+    match account.provider {
+        AccountProvider::Microsoft365 => explain(account, graph::calendar_range(account, first, end)),
+        AccountProvider::ImapSmtp | AccountProvider::Gmail => Err(
+            "El calendario solo está disponible en cuentas de Microsoft.".to_string(),
+        ),
+    }
+}
+
+/// Crea un evento en un calendario de la cuenta. Pide antes el permiso de escritura.
+pub fn create_event(account: &MailAccount, calendar_id: &str, event: &NewEvent) -> Result<(), String> {
+    match account.provider {
+        AccountProvider::Microsoft365 => {
+            oauth::require_calendar_write(account)?;
+            explain(account, graph::create_event(account, calendar_id, event))
+        }
+        _ => Err("Esta cuenta no permite crear eventos.".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_sort_by_role_then_name() {
+        let folder = |name: &str, role| MailFolder {
+            id: name.to_string(),
+            name: name.to_string(),
+            role,
+            ..MailFolder::default()
+        };
+        let sorted = sort_folders(vec![
+            folder("zeta", FolderRole::Other),
+            folder("Papelera", FolderRole::Trash),
+            folder("alfa", FolderRole::Other),
+            folder("Entrada", FolderRole::Inbox),
+        ]);
+        let names: Vec<&str> = sorted.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["Entrada", "Papelera", "alfa", "zeta"]);
+    }
+
+    #[test]
+    fn gmail_does_not_get_a_duplicate_sent_copy() {
+        let mut account = MailAccount {
+            smtp_host: "smtp.gmail.com".to_string(),
+            ..MailAccount::default()
+        };
+        assert!(provider_saves_sent_copy(&account));
+        account.smtp_host = "smtp.fastmail.com".to_string();
+        assert!(!provider_saves_sent_copy(&account));
+    }
+
+    #[test]
+    fn session_password_overrides_and_can_be_forgotten() {
+        let account = MailAccount {
+            id: "test-session-secret".to_string(),
+            ..MailAccount::default()
+        };
+        assert!(password_for(&account).is_err());
+        remember_session_password(&account.id, "abc");
+        assert_eq!(password_for(&account).as_deref(), Ok("abc"));
+        forget_session_secrets(&account.id);
+        assert!(password_for(&account).is_err());
+    }
+}

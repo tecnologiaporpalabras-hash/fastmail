@@ -1,0 +1,5 @@
+# Copia este archivo como oauth-clients.local, rellena los valores y recompila.
+# Los identificadores quedan dentro del ejecutable: quien use la app solo elige su cuenta e inicia sesion.
+FLUENT_MAIL_MICROSOFT_CLIENT_ID=
+FLUENT_MAIL_GOOGLE_CLIENT_ID=
+FLUENT_MAIL_GOOGLE_CLIENT_SECRET=

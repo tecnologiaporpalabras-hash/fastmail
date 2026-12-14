@@ -1,38 +1,39 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::model::{Draft, MailMessage, UserSettings};
+use crate::model::{Draft, GraphCursor, MailFolder, MailMessage, UserSettings};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 
+pub mod mail_db;
+
+const CACHE_VERSION: u32 = 2;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MailCacheInfo {
-    pub account_id: String,
     pub message_count: usize,
     pub saved_at_epoch_secs: Option<u64>,
-    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MailCache {
+    pub folders: Vec<MailFolder>,
+    pub messages: Vec<MailMessage>,
+    pub graph_cursors: HashMap<String, GraphCursor>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AccountSecrets {
     pub imap_smtp_password: String,
     pub microsoft_refresh_token: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AccountSecretInfo {
-    pub account_id: String,
-    pub has_imap_smtp_password: bool,
-    pub has_microsoft_refresh_token: bool,
-    pub updated_at_epoch_secs: Option<u64>,
-    pub path: PathBuf,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -43,97 +44,129 @@ struct AccountSecretDisk {
     encrypted_microsoft_refresh_token: Vec<u8>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct MailCacheSnapshot {
     cache_version: u32,
     saved_at_epoch_secs: u64,
+    #[serde(default)]
+    folders: Vec<MailFolder>,
     messages: Vec<MailMessage>,
 }
 
 enum DraftWriteRequest {
     Save(Draft),
+    Clear,
+    Flush(mpsc::Sender<()>),
 }
 
 static DRAFT_WRITER: OnceLock<mpsc::Sender<DraftWriteRequest>> = OnceLock::new();
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum MailCacheDisk {
-    Snapshot(MailCacheSnapshot),
-    Legacy(Vec<MailMessage>),
-}
-
+/// Carga los ajustes. Si el archivo esta danado se aparta en vez de sobrescribirlo despues,
+/// para no perder la lista de cuentas sin aviso.
 pub fn load_user_settings() -> UserSettings {
     let path = settings_path();
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = fs::read_to_string(&path) else {
         return UserSettings::default();
     };
 
-    serde_json::from_str(&text).unwrap_or_default()
+    parse_settings(&text).unwrap_or_else(|_| {
+        let _ = fs::rename(&path, path.with_extension("danado.json"));
+        UserSettings::default()
+    })
+}
+
+/// Archivo JSON propio de la carpeta de datos (`later.json`...). Sin archivo o danado: `None`.
+pub fn load_json_file<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    let text = fs::read_to_string(data_dir().join(name)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn save_json_file<T: serde::Serialize>(name: &str, value: &T) -> Result<(), String> {
+    write_json(&data_dir().join(name), value)
 }
 
 pub fn save_user_settings(settings: &UserSettings) -> Result<(), String> {
-    let path = settings_path();
-    write_json(path, settings)
+    write_json(&settings_path(), settings)
 }
 
-pub fn load_mail_cache(account_id: &str) -> Vec<MailMessage> {
-    let path = mail_cache_path(account_id);
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-
-    parse_mail_cache(&text)
-        .map(|cache| cache.messages())
-        .unwrap_or_default()
+pub fn export_user_settings(path: &Path, mut settings: UserSettings) -> Result<(), String> {
+    settings.recent_searches.clear();
+    write_json(path, &settings)
+}
+/// Las caches de formatos anteriores no tienen `folder_id` ni `remote_id`: se descartan y se
+/// vuelven a descargar en la siguiente sincronizacion.
+pub fn load_mail_cache(account_id: &str) -> MailCache {
+    match mail_db::load(account_id) {
+        Ok(Some(cache)) => return cache,
+        Ok(None) => {}
+        Err(error) => log_fault("mail-cache", &error),
+    }
+    let Some(snapshot) = read_cache_snapshot(account_id) else { return MailCache::default() };
+    let cache = MailCache { folders: snapshot.folders, messages: snapshot.messages, ..MailCache::default() };
+    match mail_db::save(account_id, snapshot.saved_at_epoch_secs, &cache) {
+        Ok(()) => {
+            if let Err(error) = remove_if_exists(&mail_cache_path(account_id)) {
+                log_fault("mail-cache-migration", &error);
+            }
+        }
+        Err(error) => log_fault("mail-cache-migration", &error),
+    }
+    cache
 }
 
-pub fn save_mail_cache(account_id: &str, messages: &[MailMessage]) -> Result<(), String> {
-    let snapshot = MailCacheSnapshot {
-        cache_version: 1,
-        saved_at_epoch_secs: unix_timestamp(),
-        messages: messages.to_vec(),
-    };
-    write_json(mail_cache_path(account_id), &snapshot)
+/// Anade una linea a `faults.log`. Nunca incluye credenciales: solo el mensaje del panico.
+pub fn log_fault(context: &str, message: &str) {
+    use std::io::Write as _;
+    let directory = data_dir();
+    let _ = fs::create_dir_all(&directory);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("faults.log"))
+    {
+        let _ = writeln!(file, "[{context}] {message}");
+    }
+}
+
+/// Editores como el Bloc de notas pueden guardar con BOM, que serde_json rechaza.
+fn parse_settings(text: &str) -> serde_json::Result<UserSettings> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+}
+
+fn read_cache_snapshot(account_id: &str) -> Option<MailCacheSnapshot> {
+    let text = fs::read_to_string(mail_cache_path(account_id)).ok()?;
+    serde_json::from_str::<MailCacheSnapshot>(&text)
+        .ok()
+        .filter(|snapshot| snapshot.cache_version == CACHE_VERSION)
+}
+
+pub fn save_mail_cache(account_id: &str, cache: &MailCache) -> Result<(), String> {
+    mail_db::save(account_id, unix_timestamp(), cache)
 }
 
 pub fn load_mail_cache_info(account_id: &str) -> MailCacheInfo {
-    let path = mail_cache_path(account_id);
-    let text = fs::read_to_string(&path).ok();
-    let parsed = text.as_deref().and_then(parse_mail_cache);
-    let message_count = parsed
-        .as_ref()
-        .map(MailCacheDisk::message_count)
-        .unwrap_or(0);
-    let saved_at_epoch_secs = parsed
-        .as_ref()
-        .and_then(MailCacheDisk::saved_at_epoch_secs)
-        .or_else(|| file_modified_epoch_secs(&path));
-
-    MailCacheInfo {
-        account_id: account_id.to_string(),
-        message_count,
-        saved_at_epoch_secs,
-        path,
+    if let Ok(Some(info)) = mail_db::info(account_id) {
+        return info;
     }
+    read_cache_snapshot(account_id)
+        .map(|snapshot| MailCacheInfo {
+            message_count: snapshot.messages.len(),
+            saved_at_epoch_secs: Some(snapshot.saved_at_epoch_secs),
+        })
+        .unwrap_or_default()
 }
 
 pub fn clear_mail_cache(account_id: &str) -> Result<(), String> {
-    let path = mail_cache_path(account_id);
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| error.to_string())
-    } else {
-        Ok(())
-    }
+    remove_if_exists(&mail_cache_path(account_id))?;
+    mail_db::clear(Some(account_id))
 }
 
 pub fn clear_all_mail_caches() -> Result<(), String> {
     let path = mail_cache_dir();
     if path.exists() {
-        fs::remove_dir_all(path).map_err(|error| error.to_string())
-    } else {
-        Ok(())
+        fs::remove_dir_all(path).map_err(|error| error.to_string())?;
     }
+    mail_db::clear(None)
 }
 
 pub fn load_account_secrets(account_id: &str) -> Result<AccountSecrets, String> {
@@ -147,36 +180,11 @@ pub fn load_account_secrets(account_id: &str) -> Result<AccountSecrets, String> 
     })
 }
 
-pub fn account_secret_info(account_id: &str) -> AccountSecretInfo {
-    let path = account_secret_path(account_id);
-    let disk = read_account_secret_disk(account_id).ok().flatten();
-
-    AccountSecretInfo {
-        account_id: account_id.to_string(),
-        has_imap_smtp_password: disk
-            .as_ref()
-            .is_some_and(|secret| !secret.encrypted_imap_smtp_password.is_empty()),
-        has_microsoft_refresh_token: disk
-            .as_ref()
-            .is_some_and(|secret| !secret.encrypted_microsoft_refresh_token.is_empty()),
-        updated_at_epoch_secs: disk
-            .as_ref()
-            .map(|secret| secret.updated_at_epoch_secs)
-            .or_else(|| file_modified_epoch_secs(&path)),
-        path,
-    }
-}
-
-pub fn has_account_secret(account_id: &str) -> bool {
-    let info = account_secret_info(account_id);
-    info.has_imap_smtp_password || info.has_microsoft_refresh_token
-}
-
 pub fn save_imap_smtp_password(account_id: &str, password: &str) -> Result<(), String> {
     let mut disk = read_account_secret_disk(account_id)?.unwrap_or_else(empty_account_secret_disk);
     disk.encrypted_imap_smtp_password = encrypt_secret_field(password)?;
     disk.updated_at_epoch_secs = unix_timestamp();
-    write_json(account_secret_path(account_id), &disk)
+    write_json(&account_secret_path(account_id), &disk)
 }
 
 pub fn save_microsoft_refresh_token(account_id: &str, refresh_token: &str) -> Result<(), String> {
@@ -187,16 +195,51 @@ pub fn save_microsoft_refresh_token(account_id: &str, refresh_token: &str) -> Re
     let mut disk = read_account_secret_disk(account_id)?.unwrap_or_else(empty_account_secret_disk);
     disk.encrypted_microsoft_refresh_token = encrypt_secret_field(refresh_token)?;
     disk.updated_at_epoch_secs = unix_timestamp();
-    write_json(account_secret_path(account_id), &disk)
+    write_json(&account_secret_path(account_id), &disk)
 }
 
 pub fn clear_account_secrets(account_id: &str) -> Result<(), String> {
-    let path = account_secret_path(account_id);
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| error.to_string())
-    } else {
-        Ok(())
+    remove_if_exists(&account_secret_path(account_id))
+}
+
+/// Clave de API del proveedor de IA, cifrada con DPAPI para el usuario de Windows. Nunca va en
+/// `settings.json`.
+pub fn load_ai_api_key() -> Result<String, String> {
+    match fs::read(ai_key_path()) {
+        Ok(bytes) => decrypt_secret_field(&bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.to_string()),
     }
+}
+
+pub fn save_ai_api_key(key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return remove_if_exists(&ai_key_path());
+    }
+    let encrypted = encrypt_secret_field(key)?;
+    let path = ai_key_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, encrypted).map_err(|error| error.to_string())?;
+    fs::rename(&temporary, &path).map_err(|error| error.to_string())
+}
+
+pub fn load_ai_usage() -> crate::intelligence::usage::MonthlyUsage {
+    fs::read_to_string(data_dir().join("ai-usage.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ai_usage(usage: &crate::intelligence::usage::MonthlyUsage) -> Result<(), String> {
+    write_json(&data_dir().join("ai-usage.json"), usage)
+}
+
+fn ai_key_path() -> PathBuf {
+    data_dir().join("secrets").join("ai-provider.bin")
 }
 
 pub fn load_draft() -> Draft {
@@ -207,27 +250,40 @@ pub fn load_draft() -> Draft {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-pub fn save_draft(draft: &Draft) -> Result<(), String> {
-    if draft.is_dirty() {
-        write_json(draft_path(), draft)
-    } else {
-        delete_draft()
-    }
-}
-
+/// Guarda en segundo plano agrupando pulsaciones seguidas.
 pub fn save_draft_deferred(draft: Draft) {
-    let sender = DRAFT_WRITER.get_or_init(start_draft_writer);
-    if sender.send(DraftWriteRequest::Save(draft.clone())).is_err() {
-        let _ = save_draft(&draft);
-    }
+    send_draft_request(DraftWriteRequest::Save(draft));
 }
 
-pub fn delete_draft() -> Result<(), String> {
-    let path = draft_path();
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| error.to_string())
-    } else {
-        Ok(())
+/// Pasa por la misma cola que los guardados: un guardado pendiente no puede resucitar un
+/// borrador ya enviado o descartado.
+pub fn clear_draft_deferred() {
+    send_draft_request(DraftWriteRequest::Clear);
+}
+
+/// Espera a que el borrador pendiente llegue a disco (al cerrar la app).
+pub fn flush_draft() {
+    let (sender, receiver) = mpsc::channel();
+    send_draft_request(DraftWriteRequest::Flush(sender));
+    let _ = receiver.recv_timeout(Duration::from_secs(2));
+}
+
+fn send_draft_request(request: DraftWriteRequest) {
+    let sender = DRAFT_WRITER.get_or_init(start_draft_writer);
+    let _ = sender.send(request);
+}
+
+fn apply_draft_request(request: DraftWriteRequest) {
+    match request {
+        DraftWriteRequest::Save(draft) if draft.is_dirty() => {
+            let _ = write_json(&draft_path(), &draft);
+        }
+        DraftWriteRequest::Save(_) | DraftWriteRequest::Clear => {
+            let _ = remove_if_exists(&draft_path());
+        }
+        DraftWriteRequest::Flush(done) => {
+            let _ = done.send(());
+        }
     }
 }
 
@@ -237,65 +293,251 @@ fn start_draft_writer() -> mpsc::Sender<DraftWriteRequest> {
         .name("fluent-mail-draft-writer".to_string())
         .spawn(move || {
             while let Ok(mut request) = receiver.recv() {
-                while let Ok(newer_request) = receiver.recv_timeout(Duration::from_millis(250)) {
-                    request = newer_request;
-                }
-
-                match request {
-                    DraftWriteRequest::Save(draft) => {
-                        let _ = save_draft(&draft);
+                loop {
+                    if matches!(request, DraftWriteRequest::Flush(_)) {
+                        break;
+                    }
+                    match receiver.recv_timeout(Duration::from_millis(250)) {
+                        // Un Flush debe escribir antes lo pendiente, no sustituirlo.
+                        Ok(flush @ DraftWriteRequest::Flush(_)) => {
+                            apply_draft_request(request);
+                            request = flush;
+                        }
+                        Ok(newer) => request = newer,
+                        Err(_) => break,
                     }
                 }
+                apply_draft_request(request);
             }
         })
         .expect("No se pudo iniciar el guardado diferido de borradores.");
     sender
 }
 
-fn write_json<T: serde::Serialize>(path: PathBuf, value: &T) -> Result<(), String> {
+/// Escritura atomica: un corte a mitad no deja el archivo anterior a medias.
+fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let parent = path
         .parent()
-        .ok_or_else(|| "No se pudo resolver la carpeta de configuracion.".to_string())?;
+        .ok_or_else(|| "No se pudo resolver la carpeta de configuración.".to_string())?;
 
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(path, text).map_err(|error| error.to_string())
+    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&temporary, text).map_err(|error| error.to_string())?;
+    fs::rename(&temporary, path).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        error.to_string()
+    })
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Carpeta de datos. `FLUENT_MAIL_DATA_DIR` la redirige para pruebas aisladas.
+pub fn data_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("FLUENT_MAIL_DATA_DIR") {
+        return PathBuf::from(custom);
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("FluentMailCalendarReactor")
 }
 
 pub fn settings_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("FluentMailCalendarReactor")
-        .join("settings.json")
+    data_dir().join("settings.json")
 }
 
-pub fn draft_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("FluentMailCalendarReactor")
-        .join("draft.json")
-}
-
-fn account_secret_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("FluentMailCalendarReactor")
-        .join("secrets")
+fn draft_path() -> PathBuf {
+    data_dir().join("draft.json")
 }
 
 fn account_secret_path(account_id: &str) -> PathBuf {
-    account_secret_dir().join(format!("{}.json", safe_file_part(account_id)))
+    data_dir()
+        .join("secrets")
+        .join(format!("{}.json", safe_file_part(account_id)))
 }
 
 fn mail_cache_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("FluentMailCalendarReactor")
-        .join("mail-cache")
+    data_dir().join("mail-cache")
 }
 
 fn mail_cache_path(account_id: &str) -> PathBuf {
     mail_cache_dir().join(format!("{}.json", safe_file_part(account_id)))
+}
+
+/// Guarda un adjunto en Descargas sin pisar nada y sin salir de esa carpeta.
+pub fn save_attachment_to_downloads(name: &str, contents: &[u8]) -> Result<PathBuf, String> {
+    let directory = dirs::download_dir().unwrap_or_else(|| data_dir().join("adjuntos"));
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let path = unique_path(&directory, &safe_attachment_name(name));
+    fs::write(&path, contents).map_err(|error| error.to_string())?;
+    mark_from_internet(&path);
+    Ok(path)
+}
+
+/// Marca el archivo como llegado de Internet, como hace Outlook: Word o Excel lo abren en vista
+/// protegida y Windows avisa antes de ejecutar nada.
+fn mark_from_internet(path: &Path) {
+    let stream = format!("{}:Zone.Identifier", path.display());
+    let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+/// Carpeta temporal del paquete (`TempState`). Dentro de MSIX, lo escrito en `AppData\Local\Temp`
+/// va a una copia privada que la app que abre el archivo no veria; `TempState` es la ruta real.
+fn packaged_temp_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+    let mut length = 0u32;
+    // SAFETY: la primera llamada solo pide el tamano; la segunda escribe como mucho `length`
+    // caracteres en un buffer de ese tamano.
+    let name = unsafe {
+        GetCurrentPackageFamilyName(&mut length, std::ptr::null_mut());
+        if length == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; length as usize];
+        if GetCurrentPackageFamilyName(&mut length, buffer.as_mut_ptr()) != 0 {
+            return None;
+        }
+        String::from_utf16_lossy(&buffer[..length.saturating_sub(1) as usize])
+    };
+    Some(dirs::data_local_dir()?.join("Packages").join(name).join("TempState"))
+}
+
+fn preview_dir() -> PathBuf {
+    packaged_temp_dir().unwrap_or_else(std::env::temp_dir).join("PulseMail-vista-previa")
+}
+
+pub fn preview_path(key: &str, name: &str) -> PathBuf {
+    let digest = crate::photos::sha256_hex(key.as_bytes());
+    preview_dir().join(&digest[..digest.len().min(16)]).join(safe_attachment_name(name))
+}
+
+/// Guarda un adjunto en una carpeta temporal para abrirlo, sin dejarlo en Descargas. Cada adjunto
+/// va en su propia subcarpeta (`key`), para que dos con el mismo nombre no se pisen.
+pub fn save_attachment_for_preview(key: &str, name: &str, contents: &[u8]) -> Result<PathBuf, String> {
+    let path = preview_path(key, name);
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    }
+    fs::write(&path, contents).map_err(|error| error.to_string())?;
+    mark_from_internet(&path);
+    Ok(path)
+}
+
+/// Copias de lo soltado en el borrador, que debe durar tanto como el borrador.
+fn draft_files_dir() -> PathBuf {
+    data_dir().join("draft-files")
+}
+
+fn new_draft_file(name: &str) -> Result<PathBuf, String> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let directory = draft_files_dir().join(format!("{nanos:x}-{sequence:x}"));
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    Ok(directory.join(safe_attachment_name(name)))
+}
+
+pub fn save_draft_file(name: &str, contents: &[u8]) -> Result<PathBuf, String> {
+    let path = new_draft_file(name)?;
+    fs::write(&path, contents).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
+/// Un archivo temporal (la vista previa de un adjunto) se copia junto al borrador, porque las vistas
+/// previas se borran al abrir la aplicacion. Los demas se adjuntan desde donde estan.
+pub fn keep_for_draft(path: &Path) -> Result<PathBuf, String> {
+    if !path.starts_with(preview_dir()) {
+        return Ok(path.to_path_buf());
+    }
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("adjunto");
+    let copy = new_draft_file(name)?;
+    fs::copy(path, &copy).map_err(|error| error.to_string())?;
+    Ok(copy)
+}
+
+/// Borra las copias que ya no usa el borrador guardado.
+pub fn clear_unused_draft_files(draft: &Draft) {
+    let Ok(entries) = fs::read_dir(draft_files_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let directory = entry.path();
+        if !draft.attachments.iter().any(|path| Path::new(path).starts_with(&directory)) {
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
+}
+
+/// Borra las vistas previas de sesiones anteriores.
+pub fn clear_attachment_previews() {
+    let _ = fs::remove_dir_all(preview_dir());
+}
+
+/// Tipos que ejecutan codigo al abrirlos: desde un correo solo se pueden guardar.
+pub fn is_risky_attachment(name: &str) -> bool {
+    const RISKY: &[&str] = &[
+        "exe", "com", "scr", "pif", "bat", "cmd", "msi", "msix", "msixbundle", "appx", "appxbundle", "ps1", "psm1",
+        "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "jar", "lnk", "url", "reg", "cpl", "msc", "inf", "dll",
+        "sys", "iso", "img", "vhd", "vhdx", "application", "appref-ms", "settingcontent-ms", "chm", "scf",
+    ];
+    Path::new(name.trim().trim_end_matches(['.', ' ']))
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| RISKY.contains(&extension.to_ascii_lowercase().as_str()))
+}
+
+/// El nombre viene del remitente: se eliminan rutas y caracteres no validos en Windows.
+pub fn safe_attachment_name(name: &str) -> String {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = leaf
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']);
+    let stem = cleaned.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.ends_with(|ch: char| ch.is_ascii_digit()));
+    if cleaned.is_empty() || reserved {
+        format!("adjunto-{}", cleaned.trim_matches('.'))
+            .trim_end_matches('-')
+            .to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn unique_path(directory: &Path, name: &str) -> PathBuf {
+    let candidate = directory.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or(name);
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| format!(".{value}"))
+        .unwrap_or_default();
+    (1..)
+        .map(|index| directory.join(format!("{stem} ({index}){extension}")))
+        .find(|candidate| !candidate.exists())
+        .expect("rango infinito")
 }
 
 fn safe_file_part(value: &str) -> String {
@@ -317,48 +559,11 @@ fn safe_file_part(value: &str) -> String {
     }
 }
 
-impl MailCacheDisk {
-    fn messages(self) -> Vec<MailMessage> {
-        match self {
-            Self::Snapshot(snapshot) => snapshot.messages,
-            Self::Legacy(messages) => messages,
-        }
-    }
-
-    fn message_count(&self) -> usize {
-        match self {
-            Self::Snapshot(snapshot) => snapshot.messages.len(),
-            Self::Legacy(messages) => messages.len(),
-        }
-    }
-
-    fn saved_at_epoch_secs(&self) -> Option<u64> {
-        match self {
-            Self::Snapshot(snapshot) => Some(snapshot.saved_at_epoch_secs),
-            Self::Legacy(_) => None,
-        }
-    }
-}
-
-fn parse_mail_cache(text: &str) -> Option<MailCacheDisk> {
-    serde_json::from_str(text).ok()
-}
-
 fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
-}
-
-fn file_modified_epoch_secs(path: &PathBuf) -> Option<u64> {
-    fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs())
 }
 
 fn read_account_secret_disk(account_id: &str) -> Result<Option<AccountSecretDisk>, String> {
@@ -469,6 +674,87 @@ fn unprotect_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    /// Prepara una carpeta de datos con una cuenta y correos ficticios, para probar la interfaz sin
+    /// tocar datos reales: `FLUENT_MAIL_DATA_DIR=<carpeta> cargo test -- --ignored write_demo_data`.
+    #[test]
+    #[ignore]
+    fn write_demo_data() {
+        assert!(std::env::var_os("FLUENT_MAIL_DATA_DIR").is_some(), "Falta FLUENT_MAIL_DATA_DIR");
+        let account = crate::model::MailAccount {
+            id: "demo".to_string(),
+            display_name: "Cuenta de prueba".to_string(),
+            email: "yo@ejemplo.invalid".to_string(),
+            provider: crate::model::AccountProvider::ImapSmtp,
+            imap_host: "imap.ejemplo.invalid".to_string(),
+            smtp_host: "smtp.ejemplo.invalid".to_string(),
+            ..crate::model::MailAccount::default()
+        };
+        let settings = UserSettings {
+            accounts: vec![account],
+            background_sync: false,
+            html_view: false,
+            ..UserSettings::default()
+        };
+        save_user_settings(&settings).unwrap();
+        let inbox = MailFolder {
+            id: "INBOX".to_string(),
+            name: "Bandeja de entrada".to_string(),
+            role: crate::model::FolderRole::Inbox,
+            unread: 1,
+            total: 2,
+        };
+        let now = unix_timestamp() as i64;
+        let message = |id: &str, sender: &str, subject: &str, age: i64| MailMessage {
+            id: id.to_string(),
+            remote_id: id.to_string(),
+            folder_id: "INBOX".to_string(),
+            sender: sender.to_string(),
+            to: "Cuenta de prueba <yo@ejemplo.invalid>".to_string(),
+            subject: subject.to_string(),
+            preview: "Correo ficticio para probar la tarjeta de contacto.".to_string(),
+            date_epoch: now - age,
+            unread: age < 3600,
+            ..MailMessage::default()
+        };
+        save_mail_cache(
+            "demo",
+            &MailCache {
+                folders: vec![inbox],
+                messages: vec![
+                    message("1", "Lucía Ferrer <lucia.ferrer@ejemplo.invalid>", "Reunión del jueves", 600),
+                    message("2", "Equipo de Pruebas <equipo@ejemplo.invalid>", "Resumen semanal", 90_000),
+                ],
+                ..MailCache::default()
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn risky_attachments_are_recognised_by_extension() {
+        for name in ["factura.pdf.exe", "Instalar.MSI", "script.js", "acceso.lnk", "x.ps1 ", "y.bat."] {
+            assert!(is_risky_attachment(name), "{name}");
+        }
+        for name in ["factura.pdf", "foto.JPG", "datos.xlsx", "sin-extension", "notas.txt"] {
+            assert!(!is_risky_attachment(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn previews_are_saved_apart_and_marked_as_downloaded() {
+        let contents = b"%PDF-1.7 prueba";
+        let first = save_attachment_for_preview("cuenta\u{1}msg\u{1}1", r"..\factura.pdf", contents).unwrap();
+        let second = save_attachment_for_preview("cuenta\u{1}msg\u{1}2", "factura.pdf", b"otro").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.file_name().unwrap(), "factura.pdf");
+        assert!(first.starts_with(preview_dir()));
+        assert_eq!(fs::read(&first).unwrap(), contents);
+        let zone = fs::read_to_string(format!("{}:Zone.Identifier", first.display())).unwrap();
+        assert!(zone.contains("ZoneId=3"));
+        let _ = fs::remove_dir_all(first.parent().unwrap());
+        let _ = fs::remove_dir_all(second.parent().unwrap());
+    }
+
     #[test]
     fn dpapi_roundtrip_keeps_secret_value() {
         let secret = "imap-password-or-refresh-token";
@@ -478,5 +764,43 @@ mod tests {
 
         let unprotected = unprotect_bytes(&protected).expect("unprotect secret");
         assert_eq!(unprotected, secret.as_bytes());
+    }
+
+    #[test]
+    fn attachment_names_cannot_escape_downloads() {
+        assert_eq!(safe_attachment_name("..\\..\\Windows\\evil.exe"), "evil.exe");
+        assert_eq!(safe_attachment_name("/etc/passwd"), "passwd");
+        assert_eq!(safe_attachment_name("fac:tura?.pdf"), "fac_tura_.pdf");
+        assert_eq!(safe_attachment_name("NUL.txt"), "adjunto-NUL.txt");
+        assert_eq!(safe_attachment_name("..."), "adjunto");
+        assert_eq!(safe_attachment_name("informe final.pdf"), "informe final.pdf");
+    }
+
+    #[test]
+    fn write_json_is_atomic_and_unique_path_avoids_overwrite() {
+        let directory = std::env::temp_dir().join(format!("fluent-mail-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("carpeta");
+        let path = directory.join("a.json");
+        write_json(&path, &vec![1, 2]).expect("primera escritura");
+        write_json(&path, &vec![3]).expect("reemplazo");
+        assert_eq!(fs::read_to_string(&path).expect("lectura").split_whitespace().count(), 3);
+        assert_eq!(unique_path(&directory, "a.json"), directory.join("a (1).json"));
+        assert_eq!(fs::read_dir(&directory).expect("listado").count(), 1);
+        fs::remove_dir_all(&directory).expect("limpieza");
+    }
+
+    #[test]
+    fn settings_edited_with_bom_still_load() {
+        let settings = parse_settings("\u{feff}{\"background_sync\":false}").expect("con BOM");
+        assert!(!settings.background_sync);
+        assert!(parse_settings("{ no es json").is_err());
+    }
+
+    #[test]
+    fn old_cache_format_is_discarded() {
+        // Formato v1: sin version actual, los mensajes no sirven para operar en el servidor.
+        let old = r#"{"cache_version":1,"saved_at_epoch_secs":1,"messages":[]}"#;
+        let snapshot: MailCacheSnapshot = serde_json::from_str(old).expect("parse");
+        assert_ne!(snapshot.cache_version, CACHE_VERSION);
     }
 }

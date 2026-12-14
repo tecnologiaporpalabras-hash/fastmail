@@ -8,6 +8,7 @@ AppPackages/
 BundleArtifacts/
 TestResults/
 target/
+oauth-clients.local
 
 # Build artifacts
 artifacts/

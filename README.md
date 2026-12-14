@@ -1,36 +1,12 @@
 # Fluent Mail & Calendar
 
-Nota: el camino activo ahora es `FluentMailCalendar.Reactor.sln`, el prototipo Windows Reactor/Rust con IMAP/SMTP inicial, Microsoft 365 por Graph, firmas y autosave de borrador. La solucion `FluentMailCalendar.sln` queda como base anterior C#/.NET/WinUI 3 y referencia de arquitectura.
+**El camino activo es [`FluentMailCalendar.Reactor`](FluentMailCalendar.Reactor/README.md)**
+(Rust y Windows Reactor): un cliente de correo con varias cuentas a la vez, tanto IMAP/SMTP
+(Gmail, Yahoo, iCloud, Fastmail, servidores propios) como Microsoft 365/Outlook.com por Graph.
+Su README explica como anadir cada tipo de cuenta, compilar y ejecutar.
 
-La vista de Correo del prototipo Reactor ya puede cargar una bandeja IMAP real
-desde el panel izquierdo usando una contrasena de sesion o guardada cifrada, con
-limite de mensajes y sin descargar cuerpos completos ni adjuntos.
-La interfaz principal sigue una direccion de tres paneles inspirada en clientes
-modernos de correo: navegacion izquierda, lista con pestañas Prioritarios/Otros
-y lector con CommandBar, adjuntos y respuesta rapida.
-
-Tambien tiene pantallas propias de `Cuentas` y `Firmas`, cache local de los
-ultimos mensajes IMAP cargados y envio SMTP desde el compositor cuando la cuenta
-tiene servidor SMTP configurado.
-La pantalla `Cuentas` gestiona cuentas reales como entradas independientes:
-crear IMAP/SMTP o Microsoft 365 desde cero, editar una cuenta guardada y borrar
-cuentas con sus secretos/cache asociados.
-La estructura de esta parte se ha alineado con ideas de Wino Mail: pagina
-dedicada de gestion, identidad estable por cuenta, servicios para alta/edicion
-y limpieza de secretos/cache al eliminar.
-
-La cache local del prototipo Reactor ahora guarda metadatos de version y fecha,
-mantiene compatibilidad con caches anteriores y se puede inspeccionar o limpiar
-desde Configuracion.
-Las credenciales opcionales de IMAP/SMTP y el refresh token de Microsoft 365 se
-guardan con DPAPI de Windows, cifrados para el usuario que ha iniciado sesion.
-
-Visual Studio ya tiene ruta de Build, Deploy y Publish para el prototipo Reactor:
-la implementacion portable se copia a `%LOCALAPPDATA%\Programs\FluentMailCalendarReactor`.
-
-Cliente nativo moderno para Windows 11 creado con C#, .NET 10 LTS, WinUI 3 y Windows App SDK Stable.
-
-La base C# anterior queda como referencia de arquitectura. El camino activo es Reactor, con carga real de correo IMAP/SMTP inicial.
+El resto de este documento describe la base anterior, `FluentMailCalendar.sln`
+(C#, .NET 10, WinUI 3), que se conserva como referencia de arquitectura.
 
 ## Requisitos
 
@@ -104,22 +80,12 @@ La app no debe comportarse como un cliente que descarga y renderiza toda la band
 - Cambiar de carpeta cancela la carga anterior.
 - El boton "Cargar mas" queda bloqueado mientras hay una pagina en curso.
 - La busqueda tiene debounce de 300 ms para no filtrar en cada pulsacion.
-- La bandeja activa de Reactor carga solo una ventana reciente del buzón y mantiene caché local por cuenta.
-- La cache local de Reactor es versionada, muestra antiguedad en Configuracion y puede limpiarse por cuenta.
-- Las contrasenas IMAP/SMTP y tokens Microsoft 365, cuando se recuerdan, quedan cifrados por usuario de Windows.
-- El lector Reactor usa acciones tipo CommandBar, adjuntos diferidos y respuestas rapidas como base visual nativa.
 - Los adjuntos no se descargan en la lista; quedan diferidos hasta que el usuario abra el mensaje o los pida.
 
 ## Prototipo Windows Reactor
 
-Tambien hay un prototipo paralelo en Rust/Windows Reactor en `FluentMailCalendar.Reactor`.
-Este camino abandona la pila C#/.NET original para explorar una app mas ligera,
-con UI declarativa nativa, cuenta IMAP/SMTP real y bandeja paginada/virtualizada.
-Windows Reactor aun es experimental: el crate publicado esta vacio, asi que el
-prototipo apunta al repositorio `microsoft/windows-rs`.
-
-La solucion funcional del prototipo Reactor esta en `FluentMailCalendar.Reactor.sln`.
-Compila con Visual Studio o con CLI.
+La solucion del proyecto Reactor esta en `FluentMailCalendar.Reactor.sln`.
+Compila con Visual Studio o con CLI, o directamente con Cargo.
 
 En Visual Studio:
 

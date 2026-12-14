@@ -12,7 +12,6 @@
     <CargoProfile Condition="'$(Configuration)' == 'Release'">release</CargoProfile>
     <CargoProfile Condition="'$(CargoProfile)' == ''">debug</CargoProfile>
     <CargoReleaseFlag Condition="'$(Configuration)' == 'Release'">--release</CargoReleaseFlag>
-    <WindowsRsRoot>C:\tmp\windows-rs-reactor</WindowsRsRoot>
     <ReactorProjectDir>$(MSBuildThisFileDirectory)..\FluentMailCalendar.Reactor\</ReactorProjectDir>
     <ReactorOutputDir>$(ReactorProjectDir)target\$(CargoTarget)\$(CargoProfile)\</ReactorOutputDir>
     <ReactorArtifactsDir>$(MSBuildThisFileDirectory)..\artifacts\FluentMailCalendar.Reactor\$(Configuration)\$(Platform)\</ReactorArtifactsDir>
@@ -27,7 +26,7 @@
     <None Include="..\FluentMailCalendar.Reactor\Cargo.lock" Link="Reactor\Cargo.lock" />
     <None Include="..\FluentMailCalendar.Reactor\README.md" Link="Reactor\README.md" />
     <None Include="..\FluentMailCalendar.Reactor\ARCHITECTURE.md" Link="Reactor\ARCHITECTURE.md" />
-    <None Include="..\FluentMailCalendar.Reactor\.cargo\config.toml" Link="Reactor\.cargo\config.toml" />
+    <None Include="..\FluentMailCalendar.Reactor\build.rs" Link="Reactor\build.rs" />
     <None Include="..\FluentMailCalendar.Reactor\src\**\*.rs" Link="Reactor\src\%(RecursiveDir)%(Filename)%(Extension)" />
     <None Include="..\README.md" Link="README.md" />
   </ItemGroup>
@@ -37,15 +36,6 @@
       <Output TaskParameter="ExitCode" PropertyName="CargoExitCode" />
     </Exec>
     <Error Condition="'$(CargoExitCode)' != '0'" Text="No se encontro Cargo. Instala Rust con rustup y abre Visual Studio de nuevo." />
-    <Exec Command="git --version" ConsoleToMSBuild="true" IgnoreExitCode="true">
-      <Output TaskParameter="ExitCode" PropertyName="GitExitCode" />
-    </Exec>
-    <Error Condition="'$(GitExitCode)' != '0' And !Exists('$(WindowsRsRoot)\crates\libs\reactor\Cargo.toml')" Text="No se encontro Git y Windows Reactor no esta clonado en $(WindowsRsRoot)." />
-  </Target>
-
-  <Target Name="EnsureWindowsReactorSource" BeforeTargets="BuildReactor">
-    <Message Importance="high" Text="Checking Windows Reactor source at $(WindowsRsRoot)" />
-    <Exec Condition="!Exists('$(WindowsRsRoot)\crates\libs\reactor\Cargo.toml')" Command="git clone --depth 1 https://github.com/microsoft/windows-rs.git &quot;$(WindowsRsRoot)&quot;" />
   </Target>
 
   <Target Name="BuildReactor" BeforeTargets="Build">
@@ -55,12 +45,14 @@
 
   <Target Name="StageReactorPackage" AfterTargets="Build">
     <ItemGroup>
-      <ReactorRuntimeFiles Include="$(ReactorOutputDir)fluent-mail-calendar-reactor.exe" />
-      <ReactorRuntimeFiles Include="$(ReactorOutputDir)resources.pri" />
-      <ReactorRuntimeFiles Include="$(ReactorOutputDir)Microsoft.WindowsAppRuntime.Bootstrap.dll" />
+      <!-- La app es autocontenida: necesita el Windows App SDK que build.rs deja junto al exe,
+           incluidas las subcarpetas de idioma. Sin ellas WinUI se cierra al crear ciertos controles. -->
+      <ReactorRuntimeFiles Include="$(ReactorOutputDir)**\*"
+                           Exclude="$(ReactorOutputDir)build\**;$(ReactorOutputDir)deps\**;$(ReactorOutputDir)examples\**;$(ReactorOutputDir)incremental\**;$(ReactorOutputDir).fingerprint\**;$(ReactorOutputDir)*.pdb;$(ReactorOutputDir)*.d;$(ReactorOutputDir).cargo-*" />
     </ItemGroup>
     <MakeDir Directories="$(ReactorArtifactsDir)" />
-    <Copy SourceFiles="@(ReactorRuntimeFiles)" DestinationFolder="$(ReactorArtifactsDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(ReactorRuntimeFiles)" DestinationFolder="$(ReactorArtifactsDir)%(RecursiveDir)" SkipUnchangedFiles="true" />
+    <Error Condition="!Exists('$(ReactorArtifactsDir)en-us\Microsoft.ui.xaml.dll.mui')" Text="Faltan los recursos de idioma de WinUI en $(ReactorArtifactsDir): la app se cerraria al abrir ciertas pantallas." />
     <Message Importance="high" Text="Reactor package staged at $(ReactorArtifactsDir)" />
   </Target>
 
@@ -73,7 +65,7 @@
     <ItemGroup>
       <ReactorDeployFiles Include="$(ReactorArtifactsDir)**\*" />
     </ItemGroup>
-    <Copy SourceFiles="@(ReactorDeployFiles)" DestinationFolder="$(ReactorDeployDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(ReactorDeployFiles)" DestinationFolder="$(ReactorDeployDir)%(RecursiveDir)" SkipUnchangedFiles="true" />
     <Message Importance="high" Text="Fluent Mail Reactor deployed to $(ReactorDeployDir)" />
   </Target>
 
@@ -81,7 +73,7 @@
     <ItemGroup>
       <ReactorPublishFiles Include="$(ReactorArtifactsDir)**\*" />
     </ItemGroup>
-    <Copy SourceFiles="@(ReactorPublishFiles)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(ReactorPublishFiles)" DestinationFolder="$(PublishDir)%(RecursiveDir)" SkipUnchangedFiles="true" />
     <Message Importance="high" Text="Publish complete. Run $(PublishDir)fluent-mail-calendar-reactor.exe" />
   </Target>
 
