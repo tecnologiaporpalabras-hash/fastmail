@@ -204,7 +204,7 @@ fn stage_locked(
             .cloned()
             .collect();
         let next = if state.selected_account_id == account.id {
-            state.next_message_after(ids)
+            state.next_row_after(ids)
         } else {
             None
         };
@@ -224,9 +224,10 @@ fn stage_locked(
                 .find_message(&account.id, id)
                 .is_some_and(|message| message.display_folder() != state.selected_folder_id)
         {
-            state.selected_message_id = next;
+            state.open_after_removal(next);
         }
     });
+    super::load_selected_body();
     Ok(count)
 }
 

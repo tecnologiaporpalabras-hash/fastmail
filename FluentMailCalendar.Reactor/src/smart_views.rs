@@ -110,7 +110,10 @@ pub fn reader_line(state: &AppState) -> Element {
     let Some((account, message)) = state.selected_account().zip(state.selected_message()) else { return Element::Empty };
     let manual = state.manual_interest(account, message);
     let (account_id, message_id) = (account.id.clone(), message.id.clone());
-    let interest_menu = fluent::tool("\u{E734}", "Interés")
+    // En un lector estrecho los botones se quedan en su icono: con texto tapaban la clasificacion.
+    let compact = crate::layout::reader_width(state.settings.hide_folder_pane, state.settings.show_my_day) < 800.0;
+    let fit = |tool: fluent::Tool| if compact { tool.compact() } else { tool };
+    let interest_menu = fit(fluent::tool("\u{E734}", "Interés"))
         .tooltip("Marca este mensaje para afinar Interesantes y Otros")
         .text_menu(["Interesante", "No me interesa", "Quitar marca"].into_iter().map(menu_item).collect(), move |label: String| {
             let value = match label.as_str() {
@@ -132,7 +135,7 @@ pub fn reader_line(state: &AppState) -> Element {
         chips.push(chip(format!("{} · sugerido", value.label())));
     }
 
-    let topic_menu = fluent::tool("\u{E8EC}", "Tema")
+    let topic_menu = fit(fluent::tool("\u{E8EC}", "Tema"))
         .tooltip("Corregir el tema de este correo")
         .text_menu(
             Category::ALL.iter().map(|category| menu_item(category.label())).collect(),
@@ -143,7 +146,7 @@ pub fn reader_line(state: &AppState) -> Element {
             },
         )
         .build();
-    let priority_menu = fluent::tool("\u{E8C9}", "Prioridad")
+    let priority_menu = fit(fluent::tool("\u{E8C9}", "Prioridad"))
         .tooltip("Corregir la prioridad de este correo")
         .text_menu(
             Priority::ALL.iter().map(|priority| menu_item(priority.label())).collect(),
@@ -163,7 +166,7 @@ pub fn reader_line(state: &AppState) -> Element {
         "Todo su dominio es proveedor",
         "Autoarchivar próximos correos…",
     ];
-    let sender_menu = fluent::tool("\u{E77B}", "Remitente")
+    let sender_menu = fit(fluent::tool("\u{E77B}", "Remitente"))
         .tooltip("Aprender de este remitente: se aplica a todo lo que envíe, también a lo ya recibido")
         .text_menu(SENDER_ITEMS.iter().map(|item| menu_item(*item)).collect(), |label: String| {
             match label.as_str() {
@@ -179,7 +182,7 @@ pub fn reader_line(state: &AppState) -> Element {
         })
         .build();
     let undo: Element = if analysis.manually_overridden {
-        fluent::tool("\u{E7A7}", "Deshacer corrección").on_click(smart::reset_correction).build()
+        fit(fluent::tool("\u{E7A7}", "Deshacer corrección")).on_click(smart::reset_correction).build()
     } else {
         Element::Empty
     };
@@ -197,7 +200,7 @@ pub fn reader_line(state: &AppState) -> Element {
             // así que la barra se monta de nuevo cuando aparece o desaparece «Deshacer».
             hstack((interest_menu, topic_menu, priority_menu, sender_menu, undo))
                 .spacing(2.0)
-                .with_key(format!("correccion:{}", analysis.manually_overridden))
+                .with_key(format!("correccion:{}:{compact}", analysis.manually_overridden))
                 .grid_column(1),
         ))
         .columns([GridLength::Star(1.0), GridLength::Auto])

@@ -674,60 +674,89 @@ fn unprotect_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    /// Prepara una carpeta de datos con una cuenta y correos ficticios, para probar la interfaz sin
+    /// Prepara una carpeta de datos con dos cuentas y correos ficticios, para probar la interfaz sin
     /// tocar datos reales: `FLUENT_MAIL_DATA_DIR=<carpeta> cargo test -- --ignored write_demo_data`.
     #[test]
     #[ignore]
     fn write_demo_data() {
+        use crate::model::{AccountProvider, FolderRole, MailAccount, MessageBody};
         assert!(std::env::var_os("FLUENT_MAIL_DATA_DIR").is_some(), "Falta FLUENT_MAIL_DATA_DIR");
-        let account = crate::model::MailAccount {
-            id: "demo".to_string(),
+        let account = |id: &str, alias: &str, email: &str| MailAccount {
+            id: id.to_string(),
+            alias: alias.to_string(),
             display_name: "Cuenta de prueba".to_string(),
-            email: "yo@ejemplo.invalid".to_string(),
-            provider: crate::model::AccountProvider::ImapSmtp,
+            email: email.to_string(),
+            provider: AccountProvider::ImapSmtp,
             imap_host: "imap.ejemplo.invalid".to_string(),
             smtp_host: "smtp.ejemplo.invalid".to_string(),
-            ..crate::model::MailAccount::default()
+            ..MailAccount::default()
         };
         let settings = UserSettings {
-            accounts: vec![account],
+            accounts: vec![account("demo", "Personal", "yo@ejemplo.invalid"), account("demo2", "Trabajo", "yo@empresa.invalid")],
             background_sync: false,
-            html_view: false,
+            notify_mail: false,
+            notify_reminders: false,
+            html_view: true,
             ..UserSettings::default()
         };
         save_user_settings(&settings).unwrap();
-        let inbox = MailFolder {
-            id: "INBOX".to_string(),
-            name: "Bandeja de entrada".to_string(),
-            role: crate::model::FolderRole::Inbox,
-            unread: 1,
-            total: 2,
-        };
         let now = unix_timestamp() as i64;
-        let message = |id: &str, sender: &str, subject: &str, age: i64| MailMessage {
-            id: id.to_string(),
-            remote_id: id.to_string(),
-            folder_id: "INBOX".to_string(),
-            sender: sender.to_string(),
-            to: "Cuenta de prueba <yo@ejemplo.invalid>".to_string(),
-            subject: subject.to_string(),
-            preview: "Correo ficticio para probar la tarjeta de contacto.".to_string(),
-            date_epoch: now - age,
-            unread: age < 3600,
-            ..MailMessage::default()
-        };
-        save_mail_cache(
-            "demo",
-            &MailCache {
-                folders: vec![inbox],
-                messages: vec![
-                    message("1", "Lucía Ferrer <lucia.ferrer@ejemplo.invalid>", "Reunión del jueves", 600),
-                    message("2", "Equipo de Pruebas <equipo@ejemplo.invalid>", "Resumen semanal", 90_000),
+        const PEOPLE: [(&str, &str); 6] = [
+            ("Lucía Ferrer", "lucia.ferrer"), ("Equipo de Pruebas", "equipo"), ("Tienda de Muestra", "pedidos"),
+            ("Andrés Molina Castellanos de la Vega", "andres.molina"), ("Boletín Semanal", "boletin"), ("Marta Gil", "marta"),
+        ];
+        const SUBJECTS: [&str; 6] = [
+            "Reunión del jueves", "Resumen semanal", "Tu pedido va de camino con un asunto bastante largo para ver el recorte",
+            "Presupuesto revisado", "Novedades de diciembre", "¿Comemos mañana?",
+        ];
+        for account in ["demo", "demo2"] {
+            let folder = |id: &str, name: &str, role: FolderRole, unread: u32, total: u32| MailFolder {
+                id: id.to_string(), name: name.to_string(), role, unread, total,
+            };
+            let count = 70_usize;
+            let messages: Vec<MailMessage> = (0..count).map(|index| {
+                let (name, user) = PEOPLE[index % PEOPLE.len()];
+                MailMessage {
+                    id: format!("{account}-{index}"),
+                    remote_id: format!("{index}"),
+                    folder_id: "INBOX".to_string(),
+                    sender: format!("{name} <{user}@ejemplo.invalid>"),
+                    to: "Cuenta de prueba <yo@ejemplo.invalid>".to_string(),
+                    subject: format!("{} ({index})", SUBJECTS[index % SUBJECTS.len()]),
+                    preview: format!("Correo ficticio número {index} para probar la lista, el lector y los recortes de texto."),
+                    date_epoch: now - 600 - index as i64 * 9_000,
+                    unread: index % 4 == 0,
+                    has_attachments: index % 5 == 2,
+                    flagged: index % 9 == 4,
+                    ..MailMessage::default()
+                }
+            }).collect();
+            let unread = messages.iter().filter(|message| message.unread).count() as u32;
+            save_mail_cache(account, &MailCache {
+                folders: vec![
+                    folder("INBOX", "Bandeja de entrada", FolderRole::Inbox, unread, count as u32),
+                    folder("Drafts", "Borradores", FolderRole::Drafts, 0, 0),
+                    folder("Sent", "Elementos enviados", FolderRole::Sent, 0, 0),
+                    folder("Archive", "Archivo", FolderRole::Archive, 0, 0),
+                    folder("Trash", "Elementos eliminados", FolderRole::Trash, 0, 0),
+                    folder("Junk", "Correo no deseado", FolderRole::Junk, 0, 0),
+                    folder("Proyectos", "Proyectos", FolderRole::Other, 0, 0),
                 ],
+                messages: messages.clone(),
                 ..MailCache::default()
-            },
-        )
-        .unwrap();
+            }).unwrap();
+            for (index, message) in messages.iter().enumerate() {
+                let body = MessageBody {
+                    text: format!("Cuerpo del correo {index}"),
+                    html: Some(format!(
+                        "<h2>Correo {index}</h2><p>Hola:</p><p>Este es el cuerpo del correo <b>{index}</b> de {account}.</p>{}",
+                        "<p>Texto de relleno para que el mensaje tenga varios párrafos y se pueda desplazar.</p>".repeat(1 + index % 12),
+                    )),
+                    ..MessageBody::default()
+                };
+                assert!(mail_db::save_body(account, &message.id, &body).unwrap());
+            }
+        }
     }
 
     #[test]

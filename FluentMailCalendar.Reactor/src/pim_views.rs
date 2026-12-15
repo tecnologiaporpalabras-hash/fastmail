@@ -61,12 +61,12 @@ pub(crate) fn day_number(day: NaiveDate, size: f64, dimmed: bool) -> Element {
 
 pub fn tasks_view(state: &AppState) -> Element {
     if no_sync_accounts(state) {
-        return empty_state("Tareas", "Las tareas se sincronizan con las cuentas de Microsoft y Google. Añade una en Cuentas.")
+        return empty_state("Tareas", "Las tareas se sincronizan con las cuentas de Microsoft y Google. Añade una en Configuración › Cuentas.")
             .margin(Thickness::uniform(24.0))
             .into();
     }
     grid((side_panel(tasks_sidebar(state)), tasks_main(state).grid_column(1)))
-        .columns([GridLength::Pixel(250.0), GridLength::Star(1.0)])
+        .columns([GridLength::Pixel(crate::layout::side_column(250.0)), GridLength::Star(1.0)])
         .into()
 }
 
@@ -381,7 +381,7 @@ fn contact_name(contact: &ContactCard) -> String {
 
 pub fn contacts_view(state: &AppState) -> Element {
     if no_sync_accounts(state) {
-        return empty_state("Contactos", "Los contactos se sincronizan con las cuentas de Microsoft y Google. Añade una en Cuentas.")
+        return empty_state("Contactos", "Los contactos se sincronizan con las cuentas de Microsoft y Google. Añade una en Configuración › Cuentas.")
             .margin(Thickness::uniform(24.0))
             .into();
     }
@@ -404,7 +404,7 @@ pub fn contacts_view(state: &AppState) -> Element {
         ))
         .grid_column(1),
     ))
-    .columns([GridLength::Pixel(340.0), GridLength::Star(1.0)])
+    .columns([GridLength::Pixel(crate::layout::side_column(340.0)), GridLength::Star(1.0)])
     .into()
 }
 

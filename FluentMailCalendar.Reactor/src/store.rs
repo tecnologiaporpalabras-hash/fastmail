@@ -310,6 +310,8 @@ pub struct AppState {
     pub sent_activity: HashMap<String, Arc<HashMap<String, u8>>>,
     pub collapsed_account_ids: Vec<String>,
     pub selected_message_id: Option<String>,
+    /// Correo que se abrio solo al quitar el anterior. Sigue sin leer hasta pasar a otro, como en Outlook.
+    pub opened_by_removal: Option<(String, String)>,
     pub thread_open: bool,
     pub thread_lookup: Option<threads::ThreadLookup>,
     pub external_mail: Option<Arc<(MailMessage, MessageBody)>>,
@@ -318,6 +320,10 @@ pub struct AppState {
     pub show_images_for: Vec<String>,
     pub query: String,
     pub mail_tab: MailTab,
+    /// Con solo las pestanas a la vista, la cinta esta desplegada tras pulsar una.
+    pub ribbon_peek: bool,
+    /// Carpetas abiertas por encima de la lista, cuando no caben en su columna.
+    pub folders_open: bool,
     /// Panel del buscador desplegado bajo la barra de titulo.
     pub search_open: bool,
     pub search_tab: SearchTab,
@@ -340,6 +346,8 @@ pub struct AppState {
     pub auto_reply_refused: u32,
     /// Seccion abierta en Configuración.
     pub settings_section: SettingsSection,
+    /// Texto del buscador de Configuración.
+    pub settings_query: String,
     /// Trabajar sin conexion: no se sincroniza ni se envia hasta desactivarlo. Solo esta sesion.
     pub offline: bool,
     pub help_dialog: Option<HelpDialog>,
@@ -563,7 +571,10 @@ impl AppState {
         let query = if ids.is_some() { "" } else { &self.query };
         let now = later::now_epoch();
         let snoozed_view = self.list_filter == services::ListFilter::Snoozed;
-        let matches_index = |message: &MailMessage| ids.as_ref().is_none_or(|ids| ids.contains(message.id.as_str()))
+        // El filtro se aplica aqui, con el correo abierto a la vista (ver `passes_list_filter`).
+        let options = services::ListOptions { filter: services::ListFilter::All, ..self.list_options() };
+        let matches_index = |message: &MailMessage| self.passes_list_filter(&self.selected_account_id, message)
+            && ids.as_ref().is_none_or(|ids| ids.contains(message.id.as_str()))
             && self.later.is_snoozed(&self.selected_account_id, &message.id, now) == snoozed_view;
         if self.smart_view_active() {
             let view = self.settings.smart_inbox.find(self.current_view_id()).map(|view| view.filter.clone()).unwrap_or_default();
@@ -577,7 +588,7 @@ impl AppState {
                 None,
                 query,
                 self.visible_count,
-                self.list_options(),
+                options,
                 &keep,
             );
         }
@@ -587,7 +598,7 @@ impl AppState {
             self.category_filter_active().then_some(self.category_filter.as_str()),
             query,
             self.visible_count,
-            self.list_options(),
+            options,
             &matches_index,
         )
     }
@@ -598,6 +609,15 @@ impl AppState {
             reverse: self.settings.sort_reverse,
             filter: self.list_filter,
         }
+    }
+
+    /// Con el filtro de no leidos, abrir un correo lo marca como leido: sigue en la lista hasta pasar
+    /// a otro. Si desapareciera al abrirlo, se perderia el sitio.
+    fn passes_list_filter(&self, account_id: &str, message: &MailMessage) -> bool {
+        self.list_filter.accepts(message)
+            || (self.list_filter == services::ListFilter::Unread
+                && self.selected_account_id == account_id
+                && self.selected_message_id.as_deref() == Some(message.id.as_str()))
     }
 
     pub fn unified_page(&self) -> (Vec<(&str, &MailMessage)>, usize) {
@@ -615,7 +635,7 @@ impl AppState {
             let Some(mail) = self.mail.get(&account.id) else { continue };
             let Some(inbox) = services::folder_with_role(&mail.folders, FolderRole::Inbox) else { continue };
             rows.extend(mail.messages.iter()
-                .filter(|message| message.display_folder() == inbox.id && self.list_filter.accepts(message))
+                .filter(|message| message.display_folder() == inbox.id && self.passes_list_filter(&account.id, message))
                 .filter(|message| self.later.is_snoozed(&account.id, &message.id, now) == snoozed_view)
                 .filter(|message| view.is_none_or(|view| {
                     view.filter.interest.is_none_or(|value| self.message_interest(account, message) == value)
@@ -701,6 +721,8 @@ impl AppState {
         self.external_mail = None;
         self.visible_count = PAGE_SIZE;
         self.selected_message_id = None;
+        self.opened_by_removal = None;
+        self.folders_open = false;
         self.checked_message_ids.clear();
         self.query.clear();
         self.indexed_search = None;
@@ -734,7 +756,7 @@ impl AppState {
     /// Saca mensajes de la lista local y mueve la seleccion al siguiente. Devuelve los quitados.
     fn take_messages(&mut self, account_id: &str, ids: &[String]) -> Vec<MailMessage> {
         let visible_account = self.selected_account_id == account_id;
-        let next_selected = visible_account.then(|| self.next_message_after(ids)).flatten();
+        let next_selected = visible_account.then(|| self.next_row_after(ids)).flatten();
         let Some(mail) = self.mail.get_mut(account_id) else {
             return Vec::new();
         };
@@ -751,10 +773,10 @@ impl AppState {
             }
         }
         if visible_account {
-            if self.selected_message_id.as_ref().is_some_and(|id| ids.contains(id)) {
-                self.selected_message_id = next_selected;
-            }
             self.checked_message_ids.retain(|id| !ids.contains(id));
+            if self.selected_message_id.as_ref().is_some_and(|id| ids.contains(id)) {
+                self.open_after_removal(next_selected);
+            }
         }
         removed
     }
@@ -779,16 +801,87 @@ impl AppState {
         services::sort_newest_first(&mut mail.messages);
     }
 
-    fn next_message_after(&self, ids: &[String]) -> Option<String> {
-        let page = self.current_page();
-        let current = self.selected_message_id.as_ref()?;
-        let position = page.messages.iter().position(|message| &message.id == current)?;
-        page.messages
+    /// La lista muestra lo encontrado en todas las cuentas y carpetas.
+    pub fn showing_search_results(&self) -> bool {
+        self.search_everywhere && !self.query.trim().is_empty()
+    }
+
+    /// Filas de la lista en su orden, sin repetir: lo que se ve es lo que recorren las flechas y lo
+    /// que decide que correo se abre al quitar otro.
+    pub fn visible_rows(&self) -> Vec<(String, String)> {
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        let mut push = |account: &str, message: &MailMessage| {
+            let row = (account.to_string(), message.id.clone());
+            if seen.insert(row.clone()) {
+                rows.push(row);
+            }
+        };
+        if self.showing_search_results() {
+            mail_search::everywhere_results(self).into_iter().for_each(|(account, message)| push(account, message));
+        } else if self.unified_inbox {
+            self.unified_page().0.into_iter().for_each(|(account, message)| push(account, message));
+        } else {
+            self.current_page().messages.iter().for_each(|message| push(&self.selected_account_id, message));
+        }
+        rows
+    }
+
+    fn selected_row(&self) -> Option<(String, String)> {
+        Some((self.selected_account_id.clone(), self.selected_message_id.clone()?))
+    }
+
+    /// Deja abierto un correo de la lista, aunque sea de otra cuenta o carpeta.
+    fn select_row(&mut self, account_id: &str, message_id: &str) -> bool {
+        let Some(folder) = self.find_message(account_id, message_id).map(|message| message.display_folder().to_string()) else {
+            return false;
+        };
+        self.selected_account_id = account_id.to_string();
+        self.selected_folder_id = folder;
+        self.selected_message_id = Some(message_id.to_string());
+        true
+    }
+
+    /// Fila siguiente al correo abierto, o la anterior si era el ultimo, sin contar las que se quitan.
+    fn next_row_after(&self, removed: &[String]) -> Option<(String, String)> {
+        let current = self.selected_row()?;
+        let rows = self.visible_rows();
+        let position = rows.iter().position(|row| *row == current)?;
+        rows[position + 1..]
             .iter()
-            .skip(position + 1)
-            .chain(page.messages[..position].iter().rev())
-            .find(|message| !ids.contains(&message.id))
-            .map(|message| message.id.clone())
+            .chain(rows[..position].iter().rev())
+            // Un resultado que solo esta en el servidor hay que traerlo antes: no se abre solo.
+            .find(|(account, id)| {
+                !(*account == current.0 && removed.contains(id)) && self.find_message(account, id).is_some()
+            })
+            .cloned()
+    }
+
+    /// En la bandeja unificada y en los resultados, el siguiente puede ser de otra cuenta.
+    fn open_after_removal(&mut self, next: Option<(String, String)>) {
+        self.selected_message_id = None;
+        self.opened_by_removal = next.filter(|(account, message)| self.select_row(account, message));
+    }
+
+    /// Fila a la que lleva una flecha. Sin correo abierto, la primera.
+    fn row_by_step(&self, step: isize) -> Option<(String, String)> {
+        let rows = self.visible_rows();
+        let position = self.selected_row().and_then(|current| rows.iter().position(|row| *row == current));
+        let target = match position {
+            Some(position) => position.checked_add_signed(step)?,
+            None => 0,
+        };
+        rows.get(target).cloned()
+    }
+
+    /// Hace sitio para otro cuerpo sin tocar el que se esta leyendo ni los que estan llegando:
+    /// vaciarlo todo dejaba el lector en blanco.
+    fn make_room_for_body(&mut self) {
+        if self.bodies.len() < MAX_BODIES_IN_MEMORY {
+            return;
+        }
+        let reading = self.selected_body_key();
+        self.bodies.retain(|key, body| matches!(body, BodyState::Loading) || reading.as_ref() == Some(key));
     }
 
     fn apply_page(&mut self, account_id: &str, folder_id: &str, offset: u32, page: connectors::MessagePage) {
@@ -1563,6 +1656,30 @@ pub fn set_mail_tab(tab: MailTab) {
     mutate(|state| state.mail_tab = tab);
 }
 
+/// Pulsar una pestana. Si la cinta esta recogida, la despliega; pulsar la misma otra vez la recoge.
+pub fn press_mail_tab(tab: MailTab) {
+    mutate(|state| {
+        if state.settings.ribbon_tabs_only {
+            state.ribbon_peek = tab != MailTab::File && !(state.ribbon_peek && state.mail_tab == tab);
+        }
+        state.mail_tab = tab;
+    });
+}
+
+pub fn set_ribbon_tabs_only(tabs_only: bool) {
+    if read(|state| state.settings.ribbon_tabs_only) == tabs_only {
+        return;
+    }
+    save_settings_after(|state| {
+        state.settings.ribbon_tabs_only = tabs_only;
+        state.ribbon_peek = false;
+    });
+}
+
+pub fn toggle_folders_overlay() {
+    mutate(|state| state.folders_open = !state.folders_open);
+}
+
 // ---------- Panel del buscador ----------
 
 pub fn open_search() {
@@ -1773,6 +1890,12 @@ pub fn toggle_sort_reverse() {
 
 pub fn toggle_compact_list() {
     save_settings_after(|state| state.settings.compact_list = !state.settings.compact_list);
+}
+
+pub fn show_folder_pane(shown: bool) {
+    if read(|state| state.settings.hide_folder_pane) == shown {
+        save_settings_after(|state| state.settings.hide_folder_pane = !shown);
+    }
 }
 
 pub fn toggle_folder_pane() {
@@ -2134,6 +2257,55 @@ pub fn set_taskbar_badge(enabled: bool) {
     save_settings_after(|state| state.settings.taskbar_badge = enabled);
 }
 
+pub fn set_notify_sound(enabled: bool) {
+    save_settings_after(|state| state.settings.notify_sound = enabled);
+}
+
+pub fn set_compact_list(enabled: bool) {
+    save_settings_after(|state| state.settings.compact_list = enabled);
+}
+
+/// Cambia el fondo de la ventana. Vacio: sin imagen.
+pub fn set_background(background: &str) {
+    let previous = read(|state| state.settings.background.clone());
+    if previous == background {
+        return;
+    }
+    save_settings_after(|state| state.settings.background = background.to_string());
+    crate::backdrop::forget(&previous);
+}
+
+pub fn set_background_strength(percent: f64) {
+    let percent = percent.round().clamp(5.0, 100.0) as u32;
+    if read(|state| state.settings.background_strength) != percent {
+        save_settings_after(|state| state.settings.background_strength = percent);
+    }
+}
+
+pub fn set_background_through_cards(enabled: bool) {
+    save_settings_after(|state| state.settings.background_through_cards = enabled);
+}
+
+pub fn pick_background() {
+    let dialog = crate::native::owned_file_dialog(
+        rfd::FileDialog::new().set_title("Elegir imagen de fondo").add_filter("Imágenes", LOGO_FORMATS),
+    );
+    spawn("pick-background", move || {
+        let Some(file) = dialog.pick_file() else { return };
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos());
+        let result = logo_extension(&file)
+            .ok_or_else(|| "Elige una imagen PNG, JPG, GIF, BMP o WebP.".to_string())
+            .and_then(|extension| {
+                validate_logo(&file)?;
+                crate::backdrop::import(&file, &extension, stamp)
+            });
+        match result {
+            Ok(background) => set_background(&background),
+            Err(error) => mutate(|state| state.settings_notice = Some(Notice::new(Severity::Warning, error))),
+        }
+    });
+}
+
 pub fn set_gravatar_photos(enabled: bool) {
     save_settings_after(|state| {
         state.settings.gravatar_photos = enabled;
@@ -2198,12 +2370,9 @@ fn select_row_account(account_id: &str, message_id: &str) -> bool {
         if !state.unified_inbox && !state.search_everywhere {
             return false;
         }
-        let Some(message) = state.find_message(account_id, message_id) else { return false };
-        let folder_id = message.display_folder().to_string();
-        state.selected_account_id = account_id.to_string();
-        state.selected_folder_id = folder_id;
-        state.selected_message_id = None;
-        true
+        // Se abre en el mismo cambio: soltar antes el anterior hacia parpadear el resumen y volvia
+        // a montar el motor del lector.
+        state.select_row(account_id, message_id)
     })
 }
 
@@ -2229,7 +2398,8 @@ fn activate_single(message_id: &str) {
 }
 
 fn open_message(message_id: &str) {
-    let unread = mutate(|state| {
+    let (unread, left_behind) = mutate(|state| {
+        let left_behind = state.opened_by_removal.take();
         state.external_mail = None;
         state.selected_message_id = Some(message_id.to_string());
         state.notice = None;
@@ -2237,12 +2407,48 @@ fn open_message(message_id: &str) {
         if !state.compose.popped {
             state.compose.open = false;
         }
-        state.selected_message().is_some_and(|message| message.unread)
+        (state.selected_message().is_some_and(|message| message.unread), left_behind)
     });
+    // El que se abrio solo al borrar otro ya se ha visto: cuenta como leido al dejarlo.
+    if let Some((account_id, seen)) = left_behind
+        && seen != message_id
+        && read(|state| state.find_message(&account_id, &seen).is_some_and(|message| message.unread))
+    {
+        set_account_messages_read(&account_id, vec![seen], true);
+    }
     if unread {
         set_messages_read(vec![message_id.to_string()], true);
     }
     load_selected_body();
+}
+
+/// Correo anterior o siguiente de la lista, con las flechas o Ctrl+, y Ctrl+. como en Outlook.
+pub fn step_message(step: isize) {
+    let busy = read(|state| {
+        state.page != AppPage::Mail
+            || state.mail_tab == MailTab::File
+            || state.selection_mode
+            || state.search_open
+            || (state.compose.open && !state.compose.popped)
+    });
+    if busy {
+        return;
+    }
+    let Some((account_id, message_id)) = read(|state| state.row_by_step(step)) else { return };
+    mail_search::bring_result(&account_id, &message_id);
+    if select_row_account(&account_id, &message_id) {
+        open_message(&message_id);
+        crate::native::show_message_row(&account_id, &message_id);
+        load_more_if_last_row();
+    }
+}
+
+/// Al llegar con el teclado al final de la lista se traen los siguientes, como al desplazarla.
+fn load_more_if_last_row() {
+    let last = read(|state| state.visible_rows().last() == state.selected_row().as_ref());
+    if last {
+        load_more_near_end();
+    }
 }
 
 /// Descarga el cuerpo del mensaje seleccionado si aun no se tiene.
@@ -2252,7 +2458,42 @@ fn load_selected_body() {
     else {
         return;
     };
+    show_cached_body(&account_id, &message_id);
     ensure_body(&account_id, &message_id);
+    prepare_next_body(account_id, message_id);
+}
+
+/// Lo ya descargado se lee en el acto: pasar por "cargando" dejaba el lector en blanco un instante
+/// en cada cambio de correo.
+fn show_cached_body(account_id: &str, message_id: &str) {
+    let key = body_key(account_id, message_id);
+    if read(|state| matches!(state.bodies.get(&key), Some(BodyState::Loaded(_) | BodyState::Loading))) {
+        return;
+    }
+    // Si no se puede ahora mismo, `ensure_body` lo hace en segundo plano.
+    if let Some(body) = storage::mail_db::load_body_now(account_id, message_id) {
+        mutate(|state| {
+            state.make_room_for_body();
+            state.bodies.insert(key, BodyState::Loaded(Arc::new(body)));
+        });
+    }
+}
+
+/// Tras un momento en un correo se va trayendo el siguiente, para que al pasar a el ya este.
+/// No lo marca como leido.
+fn prepare_next_body(account_id: String, message_id: String) {
+    after_hover_delay(Duration::from_millis(700), move || {
+        let next = read(|state| {
+            let here = state.selected_row().is_some_and(|(account, id)| account == account_id && id == message_id);
+            if !here || state.offline || state.bodies.len() + 1 >= MAX_BODIES_IN_MEMORY {
+                return None;
+            }
+            state.row_by_step(1)
+        });
+        if let Some((account, id)) = next {
+            ensure_body(&account, &id);
+        }
+    });
 }
 
 /// Descarga el cuerpo de un correo de cualquier cuenta si aun no se tiene.
@@ -2264,9 +2505,7 @@ pub fn ensure_body(account_id: &str, message_id: &str) {
         if matches!(state.bodies.get(&key), Some(BodyState::Loaded(_) | BodyState::Loading)) {
             return None;
         }
-        if state.bodies.len() >= MAX_BODIES_IN_MEMORY {
-            state.bodies.clear();
-        }
+        state.make_room_for_body();
         state.bodies.insert(key.clone(), BodyState::Loading);
         Some((account, message, key))
     }) else {
@@ -2344,6 +2583,13 @@ fn set_account_messages_read(account_id: &str, ids: Vec<String>, read_flag: bool
     });
 }
 
+/// Si se ha elegido a mano que siga sin leer, pasar a otro correo no lo cambia.
+fn forget_removal_mark() {
+    if read(|state| state.opened_by_removal.is_some()) {
+        mutate(|state| state.opened_by_removal = None);
+    }
+}
+
 enum MailWrite {
     Read(String, Vec<MailMessage>, bool),
     Move(MailAccount, Vec<String>, MailFolder),
@@ -2406,6 +2652,7 @@ fn start_mail_writer() -> mpsc::Sender<MailWrite> {
 
 /// Si alguno esta sin leer, marca todos como leidos; si no, todos como no leidos.
 pub fn toggle_read(ids: Vec<String>) {
+    forget_removal_mark();
     let any_unread = read(|state| {
         state
             .selected_mail()
@@ -2485,8 +2732,21 @@ pub fn toggle_flag(ids: Vec<String>) {
 }
 
 fn set_notice(severity: Severity, text: impl Into<String>) {
-    let text = text.into();
-    mutate(|state| state.notice = Some(Notice::new(severity, text)));
+    let notice = Notice::new(severity, text);
+    let shown = notice.clone();
+    mutate(|state| state.notice = Some(notice));
+    // Lo que ha salido bien no hace falta cerrarlo a mano; avisos y errores esperan.
+    if severity == Severity::Success {
+        after_hover_delay(Duration::from_secs(6), move || {
+            if read(|state| state.notice.as_ref() == Some(&shown)) {
+                dismiss_notice();
+            }
+        });
+    }
+}
+
+pub fn dismiss_notice() {
+    mutate(|state| state.notice = None);
 }
 
 pub fn archive_messages(ids: Vec<String>) {
@@ -3235,8 +3495,16 @@ pub fn show_unified_inbox() {
 }
 
 pub fn toggle_my_day() {
-    save_settings_after(|state| state.settings.show_my_day = !state.settings.show_my_day);
-    if read(|state| state.settings.show_my_day) {
+    set_my_day(!read(|state| state.settings.show_my_day));
+}
+
+/// Con valor, no alternando: los interruptores avisan tambien al crearse y lo cambiarian solos.
+pub fn set_my_day(shown: bool) {
+    if read(|state| state.settings.show_my_day) == shown {
+        return;
+    }
+    save_settings_after(|state| state.settings.show_my_day = shown);
+    if shown {
         load_calendar();
         load_tasks_and_contacts();
     }
@@ -3543,38 +3811,89 @@ fn new_account(provider: AccountProvider) -> MailAccount {
 /// Secciones de Configuración, con su indice a la izquierda como en la Configuración de Windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsSection {
+    Accounts,
     #[default]
     General,
+    Appearance,
+    Notifications,
     Sending,
     Rules,
     SmartInbox,
     Ai,
     Privacy,
+    About,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 6] = [Self::General, Self::Sending, Self::Rules, Self::SmartInbox, Self::Ai, Self::Privacy];
+    pub const ALL: [Self; 10] = [
+        Self::Accounts,
+        Self::General,
+        Self::Appearance,
+        Self::Notifications,
+        Self::Sending,
+        Self::Rules,
+        Self::SmartInbox,
+        Self::Ai,
+        Self::Privacy,
+        Self::About,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Accounts => "Cuentas",
             Self::General => "General",
+            Self::Appearance => "Apariencia",
+            Self::Notifications => "Notificaciones",
             Self::Sending => "Envío y respuestas",
             Self::Rules => "Reglas",
             Self::SmartInbox => "Bandeja inteligente",
             Self::Ai => "Inteligencia artificial",
             Self::Privacy => "Privacidad y datos",
+            Self::About => "Acerca de",
         }
     }
 
     pub fn glyph(self) -> &'static str {
         match self {
+            Self::Accounts => "\u{E77B}",
             Self::General => "\u{E713}",
+            Self::Appearance => "\u{E790}",
+            Self::Notifications => "\u{EA8F}",
             Self::Sending => "\u{E724}",
             Self::Rules => "\u{E71C}",
             Self::SmartInbox => "\u{E734}",
             Self::Ai => "\u{E945}",
             Self::Privacy => "\u{E72E}",
+            Self::About => "\u{E946}",
         }
+    }
+
+    /// Lo que hay dentro de cada seccion, para el buscador de Configuración. Sin tildes.
+    fn contents(self) -> &'static str {
+        match self {
+            Self::Accounts => "correo añadir eliminar contraseña servidor imap smtp gmail outlook microsoft icloud buzon compartido imagen color iniciar sesion",
+            Self::General => "sincronizar cada cinco minutos html ortografia idioma deslizar gestos atajos teclado",
+            Self::Appearance => "fondo imagen color seleccion tarjetas cinta pestañas lista compacta carpetas mi dia visibilidad",
+            Self::Notifications => "avisos sonido citas recordatorios tareas numero barra de tareas globo",
+            Self::Sending => "deshacer envio respuesta automatica fuera de la oficina vacaciones firma plantillas",
+            Self::Rules => "regla mover archivar bloquear remitente no deseado",
+            Self::SmartInbox => "vistas prioridad interesantes clasificar categorias significado",
+            Self::Ai => "ia modelo proveedor deepseek resumen respuestas npu intelligence clave",
+            Self::Privacy => "imagenes remotas gravatar fotos cache limpiar exportar carpeta de datos",
+            Self::About => "version novedades ayuda arranque",
+        }
+    }
+
+    /// Todas las palabras escritas estan en el nombre o en el contenido, sin mirar tildes.
+    pub fn matches(self, query: &str) -> bool {
+        let plain = |text: &str| -> String {
+            text.to_lowercase()
+                .chars()
+                .map(|ch| match ch { 'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' | 'ü' => 'u', other => other })
+                .collect()
+        };
+        let text = plain(&format!("{} {}", self.label(), self.contents()));
+        plain(query).split_whitespace().all(|word| text.contains(word))
     }
 }
 
@@ -3582,6 +3901,19 @@ pub fn set_settings_section(section: SettingsSection) {
     if read(|state| state.settings_section != section) {
         mutate(|state| state.settings_section = section);
     }
+}
+
+/// Al buscar, se abre la primera seccion que coincide.
+pub fn search_settings(query: String) {
+    mutate(|state| {
+        if !query.trim().is_empty()
+            && !state.settings_section.matches(&query)
+            && let Some(first) = SettingsSection::ALL.into_iter().find(|section| section.matches(&query))
+        {
+            state.settings_section = first;
+        }
+        state.settings_query = query;
+    });
 }
 
 /// Abre Configuración en esa seccion.
@@ -3626,7 +3958,8 @@ fn picker_form() -> AccountForm {
 pub fn begin_add_account() {
     mutate(|state| {
         state.form = picker_form();
-        state.page = AppPage::Accounts;
+        state.page = AppPage::Settings;
+        state.settings_section = SettingsSection::Accounts;
     });
 }
 
@@ -3682,7 +4015,8 @@ pub fn add_account(kind: AddAccountKind) {
         let form = shared_mailbox_form(String::new());
         mutate(|state| {
             state.form = form;
-            state.page = AppPage::Accounts;
+            state.page = AppPage::Settings;
+            state.settings_section = SettingsSection::Accounts;
         });
         return;
     }
@@ -3695,7 +4029,8 @@ pub fn add_account(kind: AddAccountKind) {
         let form = app_password_form(host);
         mutate(|state| {
             state.form = form;
-            state.page = AppPage::Accounts;
+            state.page = AppPage::Settings;
+            state.settings_section = SettingsSection::Accounts;
         });
         return;
     }
@@ -3741,7 +4076,8 @@ pub fn open_app_password_page(url: &'static str) {
 pub fn form_new(provider: AccountProvider) {
     mutate(|state| {
         state.form = AccountForm::for_account(new_account(provider), true);
-        state.page = AppPage::Accounts;
+        state.page = AppPage::Settings;
+        state.settings_section = SettingsSection::Accounts;
     });
 }
 
@@ -4006,7 +4342,8 @@ fn start_web_login(account: MailAccount) {
         state.return_page = None;
         state.form.status = None;
         state.form.picking = false;
-        state.page = AppPage::Accounts;
+        state.page = AppPage::Settings;
+        state.settings_section = SettingsSection::Accounts;
         true
     });
     if !started {
@@ -4654,7 +4991,11 @@ pub fn set_swipe_action(left: bool, action: SwipeAction) {
 }
 
 pub fn swipe_message(account_id: &str, message_id: &str, action: SwipeAction) {
-    if action == SwipeAction::None || !select_row_account(account_id, message_id) {
+    if action == SwipeAction::None {
+        return;
+    }
+    let reading = read(AppState::selected_row);
+    if !select_row_account(account_id, message_id) {
         return;
     }
     let ids = vec![message_id.to_string()];
@@ -4665,11 +5006,28 @@ pub fn swipe_message(account_id: &str, message_id: &str, action: SwipeAction) {
         SwipeAction::ToggleRead => toggle_read(ids),
         SwipeAction::Flag => toggle_flag(ids),
     }
+    keep_reading(reading, message_id);
+}
+
+/// Lo que se hace desde una fila no cambia el correo que se esta leyendo, aunque la fila sea de
+/// otra cuenta (bandeja unificada y resultados).
+fn keep_reading(reading: Option<(String, String)>, acted_on: &str) {
+    if reading.as_ref().is_some_and(|(_, id)| id == acted_on) || read(AppState::selected_row) == reading {
+        return;
+    }
+    mutate(|state| {
+        state.opened_by_removal = None;
+        if !reading.is_some_and(|(account, id)| state.select_row(&account, &id)) {
+            state.selected_message_id = None;
+        }
+    });
 }
 
 pub fn move_row(account_id: &str, message_id: &str, folder_id: String) {
+    let reading = read(AppState::selected_row);
     if select_row_account(account_id, message_id) {
         move_to_folder(vec![message_id.to_string()], folder_id);
+        keep_reading(reading, message_id);
     }
 }
 
@@ -4925,7 +5283,12 @@ pub fn handle_key(key: &str, shift: bool) {
         "r" if !targets.is_empty() => start_reply(shift),
         "f" if !targets.is_empty() => start_forward(),
         "q" if !targets.is_empty() => set_messages_read(targets, true),
-        "u" if !targets.is_empty() => set_messages_read(targets, false),
+        "u" if !targets.is_empty() => {
+            forget_removal_mark();
+            set_messages_read(targets, false);
+        }
+        "next" => step_message(1),
+        "previous" => step_message(-1),
         "insert" if !targets.is_empty() => toggle_flag(targets),
         "f5" => refresh_selected(),
         _ => {}
@@ -5443,6 +5806,66 @@ mod tests {
         state.selected_message_id = Some("3".to_string());
         state.take_messages("a", &["3".to_string()]);
         assert_eq!(state.selected_message_id.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn unified_inbox_opens_the_next_row_even_from_another_account() {
+        let mut state = state_with_mail();
+        state.settings.accounts.push(MailAccount { id: "b".into(), ..MailAccount::default() });
+        let mut other = state.mail["a"].clone();
+        // Entre el 2 y el 1 de la primera cuenta.
+        other.messages = vec![MailMessage { date_epoch: 2, ..message("9", "INBOX", true, 2) }];
+        state.mail.insert("b".into(), other);
+        state.unified_inbox = true;
+        let rows = state.visible_rows();
+        let open = rows.iter().position(|(_, id)| id == "9").unwrap() - 1;
+        let (account, id) = rows[open].clone();
+        assert!(state.select_row(&account, &id));
+        state.take_messages(&account, &[id]);
+        assert_eq!(state.selected_row(), Some(("b".to_string(), "9".to_string())));
+        assert_eq!(state.opened_by_removal, state.selected_row(), "se abre sin marcarlo como leído");
+    }
+
+    #[test]
+    fn arrows_follow_the_visible_order_and_stop_at_the_ends() {
+        let mut state = state_with_mail();
+        state.selected_message_id = None;
+        let id = |row: Option<(String, String)>| row.map(|(_, id)| id);
+        assert_eq!(id(state.row_by_step(1)).as_deref(), Some("1"), "sin correo abierto, el primero");
+        state.selected_message_id = Some("1".into());
+        assert_eq!(id(state.row_by_step(1)).as_deref(), Some("2"));
+        assert_eq!(state.row_by_step(-1), None);
+        state.selected_message_id = Some("3".into());
+        assert_eq!(state.row_by_step(1), None);
+        state.settings.sort_reverse = true;
+        assert_eq!(id(state.row_by_step(1)).as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_message_opened_under_the_unread_filter_stays_until_leaving_it() {
+        let mut state = state_with_mail();
+        state.list_filter = services::ListFilter::Unread;
+        state.selected_message_id = Some("1".into());
+        state.apply_read("a", &["1".to_string()], true);
+        assert_eq!(state.visible_rows().len(), 2, "el abierto y el que sigue sin leer");
+        assert_eq!(state.row_by_step(1).map(|(_, id)| id).as_deref(), Some("2"));
+        state.selected_message_id = Some("2".into());
+        assert_eq!(state.visible_rows().len(), 1);
+    }
+
+    #[test]
+    fn making_room_keeps_the_open_body_and_the_ones_on_their_way() {
+        let mut state = state_with_mail();
+        state.selected_message_id = Some("1".into());
+        let open = state.selected_body_key().unwrap();
+        for index in 0..MAX_BODIES_IN_MEMORY {
+            state.bodies.insert(format!("otro-{index}"), BodyState::Failed(String::new()));
+        }
+        state.bodies.insert(open.clone(), BodyState::Failed("abierto".into()));
+        state.bodies.insert("llegando".into(), BodyState::Loading);
+        state.make_room_for_body();
+        assert_eq!(state.bodies.len(), 2);
+        assert!(state.bodies.contains_key(&open) && state.bodies.contains_key("llegando"));
     }
 
     #[test]

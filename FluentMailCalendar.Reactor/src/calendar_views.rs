@@ -111,8 +111,11 @@ pub fn calendar_view(state: &AppState) -> Element {
     // de otra vista desordenaria las filas con clave.
     let (first, _) = planner::visible_range(state.calendar_mode, day);
     let view_key = format!("cal:{:?}:{first}", state.calendar_mode);
+    // En una ventana estrecha el panel del mes se esconde: si no, los dias no se leian.
+    let narrow = crate::layout::size() == crate::layout::Size::Narrow;
+    let sidebar: Element = if narrow { Element::Empty } else { side_panel(calendar_sidebar(state, &events, &tasks)).into() };
     grid((
-        side_panel(calendar_sidebar(state, &events, &tasks)),
+        border(sidebar),
         grid((
             calendar_toolbar(state),
             border(notice_bar(&state.calendar_notice)).grid_row(1),
@@ -123,7 +126,7 @@ pub fn calendar_view(state: &AppState) -> Element {
         .grid_column(1),
         border(detail).grid_column(2),
     ))
-    .columns([GridLength::Pixel(SIDEBAR_WIDTH), GridLength::Star(1.0), detail_width])
+    .columns([GridLength::Pixel(if narrow { 0.0 } else { SIDEBAR_WIDTH }), GridLength::Star(1.0), detail_width])
     .into()
 }
 
@@ -153,6 +156,8 @@ fn calendar_toolbar(state: &AppState) -> Element {
         .spacing(8.0)
         .into(),
         CalendarMode::Year => line(day.year().to_string()).font_size(26.0).semibold().into(),
+        // Estrecha, los dias ya se leen en la cabecera y aqui solo cabia un trozo.
+        _ if crate::layout::size() == crate::layout::Size::Narrow => Element::Empty,
         _ => {
             // Con el detalle abierto la barra se estrecha: el año sobra si es el del dia mostrado.
             let mut text = planner::short_range_title(state.calendar_mode, day);

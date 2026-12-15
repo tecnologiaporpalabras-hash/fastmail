@@ -9,8 +9,8 @@ const MAX_INLINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Atajos dentro del mensaje: con el foco en el documento, el teclado no llega a la ventana.
 const READER_SCRIPT: &str = "document.addEventListener('keydown',e=>{const k=e.key.toLowerCase();\
-if(k==='delete'||k==='f5'||(e.ctrlKey&&k.length===1&&'nrfqu'.includes(k))){e.preventDefault();\
-chrome.webview.postMessage({k:k,s:e.shiftKey});}});\
+if(k==='delete'||k==='f5'||(e.ctrlKey&&k.length===1&&'nrfqu,.'.includes(k))){e.preventDefault();\
+chrome.webview.postMessage({k:k===','?'previous':k==='.'?'next':k,s:e.shiftKey});}});\
 document.addEventListener('click',e=>{const a=e.target.closest?.('a[href]');\
 if(e.isTrusted&&a&&/^(https?:|mailto:)/i.test(a.getAttribute('href'))){e.preventDefault();\
 chrome.webview.postMessage({link:a.href,label:a.innerText});}},true);";

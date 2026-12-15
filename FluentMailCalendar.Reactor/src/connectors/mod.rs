@@ -93,7 +93,7 @@ pub fn password_for(account: &MailAccount) -> Result<String, String> {
     let stored = storage::load_account_secrets(&account.id)?.imap_smtp_password;
     if stored.is_empty() {
         Err(format!(
-            "Falta la contraseña de {}. Escríbela en Cuentas.",
+            "Falta la contraseña de {}. Escríbela en Configuración › Cuentas.",
             account.label()
         ))
     } else {
@@ -110,7 +110,7 @@ pub fn refresh_token_for(account: &MailAccount) -> Result<String, String> {
     let stored = storage::load_account_secrets(&account.id)?.microsoft_refresh_token;
     if stored.is_empty() {
         Err(format!(
-            "{} no ha iniciado sesión. Pulsa Iniciar sesión en Cuentas.",
+            "{} no ha iniciado sesión. Pulsa Iniciar sesión en Configuración › Cuentas.",
             account.label()
         ))
     } else {

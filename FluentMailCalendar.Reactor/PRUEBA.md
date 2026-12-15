@@ -23,7 +23,7 @@ Es la prueba más rápida. Con Gmail:
 
 1. Activa la verificación en dos pasos y crea una contraseña de aplicación en
    <https://myaccount.google.com/apppasswords>.
-2. En la app, ve a **Cuentas**, pulsa **Añadir cuenta** y elige **Otra cuenta**.
+2. En la app, ve a **Configuración › Cuentas**, pulsa **Añadir cuenta** y elige **Otra cuenta**.
 3. Escribe tu correo electrónico: los servidores deberían rellenarse solos.
 4. Pega la contraseña de aplicación. Los espacios que muestra Google no importan.
 5. Pulsa **Probar IMAP** y **Probar SMTP**. Cada botón debe dar un mensaje de éxito.
@@ -60,7 +60,7 @@ rellena los valores (Git no sube ese archivo) y recompila:
 dotnet build FluentMailCalendar.Reactor.sln -c Release -p:Platform=ARM64
 ```
 
-Después, en **Cuentas**, pulsa **Añadir cuenta** y elige el proveedor:
+Después, en **Configuración › Cuentas**, pulsa **Añadir cuenta** y elige el proveedor:
 
 - [ ] Se abre la página oficial en tu navegador y, al identificarte, la app continúa sola y abre el correo.
 - [ ] Al pulsar **Cancelar** se vuelve a la lista de proveedores.

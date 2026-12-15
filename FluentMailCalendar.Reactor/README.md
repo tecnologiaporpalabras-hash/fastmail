@@ -6,7 +6,7 @@ revisión concreta de `microsoft/windows-rs`, porque el crate publicado es un pl
 
 ## Añadir una cuenta
 
-En **Cuentas**, escribe tu email: los servidores conocidos se rellenan solos.
+En **Configuración › Cuentas**, escribe tu email: los servidores conocidos se rellenan solos.
 
 - **Gmail, Outlook, Hotmail y Microsoft 365:** pulsa **Añadir cuenta**, elige el proveedor e
   identifícate en su página oficial. La app no ve tu contraseña. Requiere compilar con los

@@ -40,7 +40,6 @@ pub fn pane(state: &AppState) -> Element {
         .padding(Thickness::uniform(16.0))
         .max_width(880.0),
     )
-    .background(ThemeRef::LayerFill)
     .into()
 }
 

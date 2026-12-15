@@ -240,6 +240,12 @@ pub fn load_body(account: &str, message: &str) -> Result<Option<MessageBody>, St
     with_db(|db| load_body_in(db, account, message))
 }
 
+/// Como [`load_body`], para el hilo de la interfaz: si la base esta ocupada o sin abrir, no espera.
+pub fn load_body_now(account: &str, message: &str) -> Option<MessageBody> {
+    let slot = DB.try_lock().ok()?;
+    load_body_in(slot.as_ref()?, account, message).ok().flatten()
+}
+
 fn load_body_in(
     db: &Connection,
     account: &str,

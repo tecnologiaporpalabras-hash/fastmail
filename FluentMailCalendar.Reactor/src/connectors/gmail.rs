@@ -634,7 +634,7 @@ fn decode_response(status: u16, text: &str) -> Result<Value, String> {
     let value: Value = serde_json::from_str(text).unwrap_or_default();
     match status {
         200..=299 => Ok(value),
-        401 => Err("La sesión de Google ha caducado. Vuelve a iniciar sesión en Cuentas.".to_string()),
+        401 => Err("La sesión de Google ha caducado. Vuelve a iniciar sesión en Configuración › Cuentas.".to_string()),
         _ => Err(value["error"]["message"]
             .as_str()
             .map(str::to_string)

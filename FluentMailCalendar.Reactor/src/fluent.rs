@@ -9,6 +9,9 @@ use std::rc::Rc;
 
 use windows_reactor::*;
 
+use crate::context_menu::{Entry, Tint};
+use crate::layout::{Extent, text_width};
+
 const FLUENT_ICONS: &str = "Segoe Fluent Icons";
 const CHEVRON_DOWN: &str = "\u{E70D}";
 
@@ -33,6 +36,12 @@ pub struct Tool {
     checked: bool,
     primary: bool,
     wide: bool,
+    /// Relleno con el color de acento, como "Nuevo correo".
+    filled: bool,
+    /// Solo el icono, porque no cabe el texto.
+    compact: bool,
+    plain_menu: bool,
+    tint: Option<Tint>,
     on_click: Option<Action>,
     popup: Popup,
 }
@@ -47,6 +56,10 @@ pub fn tool(glyph: &str, label: impl Into<String>) -> Tool {
         checked: false,
         primary: false,
         wide: false,
+        filled: false,
+        compact: false,
+        plain_menu: false,
+        tint: None,
         on_click: None,
         popup: Popup::None,
     }
@@ -86,6 +99,81 @@ impl Tool {
         self
     }
 
+    /// Accion principal de la cinta, rellena con el color de acento.
+    pub fn filled(mut self) -> Self {
+        self.filled = true;
+        self
+    }
+
+    /// Color del icono, los mismos del menu contextual: se reconoce la accion sin leerla.
+    pub fn tint(mut self, tint: Tint) -> Self {
+        self.tint = Some(tint);
+        self
+    }
+
+    /// Deja solo el icono. El texto pasa a la descripcion emergente.
+    pub fn compact(mut self) -> Self {
+        self.compact = self.glyph.is_some();
+        self
+    }
+
+    pub fn extent(&self) -> Extent {
+        let arrow = if self.has_menu() { 17.0 } else { 0.0 };
+        let icon = 34.0 + arrow;
+        if self.label.is_empty() {
+            return Extent { full: icon, icon };
+        }
+        let glyph = if self.glyph.is_some() { 23.0 } else { 0.0 };
+        let full = 24.0 + glyph + text_width(&self.label, 13.0) + arrow;
+        Extent { full, icon: if self.glyph.is_some() { icon } else { full } }
+    }
+
+    fn has_menu(&self) -> bool {
+        !self.plain_menu && matches!(self.popup, Popup::Icons(..) | Popup::Text(..))
+    }
+
+    /// El mismo boton como opcion de menu, para lo que no cabe en la cinta, y lo que hace cada texto.
+    pub fn into_entry(self) -> (Entry, Vec<(String, Action)>) {
+        let name = if self.label.is_empty() { self.tooltip.split(" (").next().unwrap_or_default().to_string() } else { self.label.clone() };
+        // `Entry` guarda codigos fijos: solo se usan para dibujar.
+        let glyph: &'static str = self.glyph.as_deref().and_then(icons::known).unwrap_or("");
+        let enabled = self.enabled;
+        let children: Vec<(String, bool)> = match &self.popup {
+            Popup::Icons(items, _) => items
+                .iter()
+                .filter_map(|item| match item {
+                    CommandBarCommandDef::Button { label, icon } | CommandBarCommandDef::Toggle { label, icon } => {
+                        Some((label.clone(), matches!(icon, Some(Icon::Symbol(Symbol::Accept)))))
+                    }
+                    CommandBarCommandDef::Separator => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if enabled
+            && !children.is_empty()
+            && let Popup::Icons(_, pick) = self.popup
+        {
+            let entries = children
+                .iter()
+                .map(|(label, chosen)| Entry::item(label.clone(), if *chosen { icons::TASKS } else { "" }))
+                .collect();
+            let actions = children
+                .into_iter()
+                .map(|(label, _)| {
+                    let (pick, text) = (pick.clone(), label.clone());
+                    (label, Rc::new(move || pick(text.clone())) as Action)
+                })
+                .collect();
+            return (Entry::sub(name, glyph, entries), actions);
+        }
+        let mut entry = Entry::item(name.clone(), if self.checked { icons::TASKS } else { glyph }).enabled(enabled && self.on_click.is_some());
+        if let Some(tint) = self.tint {
+            entry = entry.tint(tint);
+        }
+        (entry, self.on_click.map(|action| (name, action)).into_iter().collect())
+    }
+
     pub fn on_click(mut self, action: impl Fn() + 'static) -> Self {
         self.on_click = Some(Rc::new(action));
         self
@@ -94,6 +182,12 @@ impl Tool {
     pub fn menu(mut self, items: Vec<CommandBarCommandDef>, on_item: impl Fn(String) + 'static) -> Self {
         self.popup = Popup::Icons(items, Rc::new(on_item));
         self
+    }
+
+    /// Menu de un boton que ya es una flecha.
+    pub fn menu_without_arrow(mut self, items: Vec<CommandBarCommandDef>, on_item: impl Fn(String) + 'static) -> Self {
+        self.plain_menu = true;
+        self.menu(items, on_item)
     }
 
     pub fn text_menu(mut self, items: Vec<MenuItemDef>, on_item: impl Fn(String) + 'static) -> Self {
@@ -108,35 +202,46 @@ impl Tool {
 
     fn visual(&self) -> Border {
         let dim = !self.enabled;
+        // Blanco en el tema claro y negro en el oscuro, donde el color de acento es claro.
+        let on_accent = ThemeRef::custom("TextOnAccentFillColorPrimaryBrush");
         let icon_brush = if dim {
             BrushBinding::from(ThemeRef::DisabledText)
+        } else if self.filled {
+            BrushBinding::from(on_accent.clone())
+        } else if let Some(Tint(r, g, b)) = self.tint {
+            BrushBinding::from(tinted(r, g, b))
         } else if self.checked || self.primary {
             BrushBinding::from(ThemeRef::AccentText)
         } else {
             BrushBinding::from(ThemeRef::PrimaryText)
         };
-        let text_brush = if dim { BrushBinding::from(ThemeRef::DisabledText) } else { BrushBinding::from(ThemeRef::PrimaryText) };
+        let text_brush = if dim { BrushBinding::from(ThemeRef::DisabledText) } else if self.filled { BrushBinding::from(on_accent) } else { BrushBinding::from(ThemeRef::PrimaryText) };
         let (icon_size, text_size, height) = if self.wide { (18.0, 14.0, 40.0) } else { (16.0, 13.0, 32.0) };
 
         let mut parts: Vec<Element> = Vec::new();
         if let Some(code) = &self.glyph {
+            // Con clave: al pasar de un color fijo a uno del tema (boton que se apaga), el icono
+            // reutilizado se quedaba sin color y no se veia.
+            let state = if dim { "apagado" } else if self.checked { "marcado" } else { "activo" };
             parts.push(
-                text_block(code.clone())
+                grid((text_block(code.clone())
                     .font_family(FLUENT_ICONS)
                     .font_size(icon_size)
                     .foreground(icon_brush)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .into(),
+                    .with_key(state),))
+                .into(),
             );
         }
-        if !self.label.is_empty() {
+        let only_icon = self.label.is_empty() || self.compact;
+        if !only_icon {
             let text = text_block(self.label.clone())
                 .font_size(text_size)
                 .foreground(text_brush)
                 .vertical_alignment(VerticalAlignment::Center);
-            parts.push(if self.primary || (self.checked && self.wide) { text.semibold().into() } else { text.into() });
+            parts.push(if self.primary || self.filled || (self.checked && self.wide) { text.semibold().into() } else { text.into() });
         }
-        if matches!(self.popup, Popup::Icons(..) | Popup::Text(..)) {
+        if self.has_menu() {
             parts.push(
                 text_block(CHEVRON_DOWN)
                     .font_family(FLUENT_ICONS)
@@ -147,7 +252,6 @@ impl Tool {
                     .into(),
             );
         }
-        let only_icon = self.label.is_empty();
         let padding = if self.wide {
             Thickness::xy(12.0, 0.0)
         } else if only_icon {
@@ -164,7 +268,9 @@ impl Tool {
         .padding(padding)
         .corner_radius(4.0);
         let visual = if only_icon { visual.min_width(32.0) } else { visual };
-        if self.checked {
+        if self.filled && !dim {
+            visual.background(ThemeRef::Accent).border_thickness(Thickness::uniform(1.0)).border_brush(Color::transparent())
+        } else if self.checked {
             visual
                 .background(ThemeRef::ControlFillSecondary)
                 .border_brush(ThemeRef::ControlStroke)
@@ -197,6 +303,16 @@ impl Tool {
         let hit = if tooltip.is_empty() { hit.automation_name("Botón") } else { hit.tooltip(tooltip.clone()).automation_name(tooltip) };
         let cell = grid((visual, hit));
         if self.wide { cell.horizontal_alignment(HorizontalAlignment::Stretch).into() } else { cell.into() }
+    }
+}
+
+/// En el tema oscuro, los colores de los iconos se aclaran para que se sigan viendo.
+fn tinted(r: u8, g: u8, b: u8) -> Color {
+    if current_color_scheme() == ColorScheme::Dark {
+        let lighter = |channel: u8| channel + (255 - channel) / 5 * 2;
+        Color::rgb(lighter(r), lighter(g), lighter(b))
+    } else {
+        Color::rgb(r, g, b)
     }
 }
 
@@ -289,4 +405,19 @@ pub mod icons {
     pub const EDIT: &str = "\u{E70F}";
     pub const RENAME: &str = "\u{E8AC}";
     pub const POP_OUT: &str = "\u{E8A7}";
+    /// Tres rayas: mostrar u ocultar el panel de carpetas.
+    pub const FOLDERS_PANE: &str = "\u{E700}";
+    pub const CHEVRON_DOWN: &str = "\u{E70D}";
+    pub const SEARCH: &str = "\u{E721}";
+
+    /// El codigo de una barra como texto fijo, que es lo que guardan los menus.
+    pub fn known(code: &str) -> Option<&'static str> {
+        [
+            MAIL, DELETE, ARCHIVE, MOVE, FOLDER, REPLY, REPLY_ALL, FORWARD, READ, FLAG, SNOOZE, WAITING, FILTER, ADDRESS_BOOK,
+            SELECT, SYNC, REFRESH, DOWNLOAD, PROGRESS, AIRPLANE, SWITCH, SORT, DENSITY, LAYOUT, CALENDAR, CODE, PICTURES, HELP,
+            SUPPORT, REPAIR, COMMENT, NEWS, INFO, EDIT,
+        ]
+        .into_iter()
+        .find(|known| *known == code)
+    }
 }

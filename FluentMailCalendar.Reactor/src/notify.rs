@@ -148,7 +148,7 @@ fn escape(text: &str) -> String {
 }
 
 /// Contenido del aviso. Windows muestra como mucho tres textos: titulo y dos lineas.
-pub fn toast_xml(toast: &Toast) -> String {
+pub fn toast_xml(toast: &Toast, sound: bool) -> String {
     let mut texts = format!("<text>{}</text>", escape(&toast.title));
     let lines: Vec<&String> = toast.lines.iter().filter(|line| !line.trim().is_empty()).collect();
     match lines.as_slice() {
@@ -161,9 +161,9 @@ pub fn toast_xml(toast: &Toast) -> String {
         }
     }
     format!(
-        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\">{texts}</binding></visual><audio src=\"{}\"/></toast>",
+        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\">{texts}</binding></visual>{}</toast>",
         escape(toast.group),
-        toast.sound
+        if sound { format!("<audio src=\"{}\"/>", toast.sound) } else { "<audio silent=\"true\"/>".to_string() }
     )
 }
 
@@ -237,7 +237,8 @@ fn deliver(notifier: &windows::UI::Notifications::ToastNotifier, toast: &Toast) 
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::ToastNotification;
     let document = XmlDocument::new()?;
-    document.LoadXml(&windows_core::HSTRING::from(toast_xml(toast)))?;
+    let sound = crate::store::read_state(|state| state.settings.notify_sound);
+    document.LoadXml(&windows_core::HSTRING::from(toast_xml(toast, sound)))?;
     let notification = ToastNotification::CreateToastNotification(&document)?;
     if !toast.tag.is_empty() {
         notification.SetTag(&windows_core::HSTRING::from(toast.tag.as_str()))?;
@@ -695,10 +696,12 @@ mod tests {
             group: "correo",
             sound: "ms-winsoundevent:Notification.Mail",
         };
-        let xml = toast_xml(&toast);
+        let xml = toast_xml(&toast, true);
         assert!(xml.contains("<text>Tom &amp; Jerry &lt;tj@x.com&gt;</text>"));
         assert_eq!(xml.matches("<text>").count(), 3);
         assert!(xml.contains("<text>dos\ntres</text>"));
+        assert!(xml.contains("Notification.Mail"));
+        assert!(toast_xml(&toast, false).contains("silent=\"true\""));
     }
 
     #[test]

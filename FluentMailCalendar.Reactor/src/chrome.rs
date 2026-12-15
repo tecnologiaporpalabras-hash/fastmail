@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::*;
 use crate::model::FolderRole;
 use crate::services::{ListFilter, SortBy};
-use crate::fluent::{icon_tool, icons, tool};
+use crate::fluent::{self as fluent_tools, icon_tool, icons, tool};
 use crate::store::{HelpDialog, SearchTab};
 
 const STORE_PRODUCT: &str = "ms-windows-store://pdp/?productid=9MZ8QTJBH714";
@@ -20,24 +20,103 @@ fn fluent(code: &str) -> Icon {
 
 // ---------- Buscador ----------
 
+/// Texto del buscador.
+fn search_input(state: &AppState) -> AutoSuggestBox {
+    auto_suggest_box(state.query.clone())
+        .placeholder_text("Buscar")
+        .on_text_changed(store::type_search)
+        .on_query_submitted(store::submit_search)
+}
+
+const SYNC_NOW: &str = "Sincronizar";
+const MY_DAY: &str = "Mi día";
+const BACKGROUNDS: &str = "Fondo y apariencia";
+const ACCOUNTS: &str = "Cuentas";
+const SETTINGS: &str = "Configuración";
+const NEWS: &str = "Novedades";
+
+/// Botones de la derecha de la barra de titulo, como en el nuevo Outlook: con sitio van sueltos y,
+/// si no, dentro de `···`.
+pub fn title_tools(state: &AppState) -> Element {
+    let my_day = state.settings.show_my_day;
+    let wide = crate::layout::size() == crate::layout::Size::Wide;
+    let more = icon_tool(icons::MORE, "Más").on_click(move || {
+        use context_menu::Entry;
+        let mut entries = Vec::new();
+        if !wide {
+            entries.push(Entry::item(SYNC_NOW, icons::SYNC));
+        }
+        entries.extend([
+            Entry::item(BACKGROUNDS, icons::PICTURES),
+            Entry::item(ACCOUNTS, icons::ADDRESS_BOOK),
+            Entry::item(SETTINGS, icons::SETTING),
+            Entry::Separator,
+            Entry::item(NEWS, icons::NEWS),
+        ]);
+        context_menu::show(entries, None, |label| match label.as_str() {
+            SYNC_NOW => store::sync_all(),
+            BACKGROUNDS => store::open_settings(store::SettingsSection::Appearance),
+            ACCOUNTS => store::open_settings(store::SettingsSection::Accounts),
+            SETTINGS => store::set_page(AppPage::Settings),
+            NEWS => store::open_settings(store::SettingsSection::About),
+            _ => {}
+        });
+    });
+    let mut tools: Vec<Element> = Vec::new();
+    if wide {
+        // Mi dia solo acompana al correo, y solo con sitio para el.
+        if state.page == AppPage::Mail && crate::layout::my_day_fits(crate::layout::width(), state.settings.hide_folder_pane) {
+            tools.push(
+                icon_tool(icons::CALENDAR, if my_day { "Ocultar Mi día" } else { MY_DAY })
+                    .checked(my_day)
+                    .on_click(store::toggle_my_day)
+                    .build(),
+            );
+        }
+        tools.push(icon_tool(icons::SYNC, "Sincronizar todo").on_click(store::sync_all).build());
+        tools.push(
+            icon_tool(icons::SETTING, SETTINGS).on_click(|| store::set_page(AppPage::Settings)).build(),
+        );
+    }
+    tools.push(more.build());
+    // Con clave en el conjunto: cambian a la vez los botones y sus fondos.
+    let key = format!("titulo:{}:{my_day}", tools.len());
+    grid((hstack(tools).spacing(2.0).vertical_alignment(VerticalAlignment::Center).with_key(key),)).into()
+}
+
 /// Cuadro de la barra de titulo. Al escribir, o al pulsar el boton de opciones, se despliega el panel.
+/// Si no cabe, queda la lupa y el texto se escribe en el panel.
 pub fn search_box(state: &AppState) -> Element {
+    // En un panel: como contenido directo de la barra de titulo, Reactor no cambia el cuadro por la
+    // lupa. El margen deja sitio al logo.
+    grid((search_control(state),)).margin(Thickness { left: crate::layout::RAIL - 8.0, top: 0.0, right: 0.0, bottom: 0.0 }).into()
+}
+
+fn search_control(state: &AppState) -> Element {
+    let Some(width) = crate::layout::search_width() else {
+        return border(
+            icon_tool(icons::SEARCH, "Buscar")
+                .on_click(|| if store::read_state(|state| state.search_open) { store::close_search() } else { store::open_search() })
+                .build(),
+        )
+        .vertical_alignment(VerticalAlignment::Center)
+        .with_key("buscador-icono")
+        .into();
+    };
     let options = icon_tool(icons::FILTER, "Opciones de búsqueda").on_click(|| if store::read_state(|state| state.search_open) { store::close_search() } else { store::open_search() });
     border(
         grid((
-            auto_suggest_box(state.query.clone())
-                .placeholder_text("Buscar")
-                .on_text_changed(store::type_search)
-                .on_query_submitted(store::submit_search),
+            search_input(state),
             border(options.build()).vertical_alignment(VerticalAlignment::Center).grid_column(1),
         ))
         .columns([GridLength::Star(1.0), GridLength::Auto])
         .column_spacing(4.0),
     )
-    .width(720.0)
+    .width(width)
     .vertical_alignment(VerticalAlignment::Center)
     .background(Color::transparent())
     .on_tapped(store::open_search)
+    .with_key("buscador")
     .into()
 }
 
@@ -49,8 +128,13 @@ pub fn search_layer(state: &AppState) -> Element {
     }
     // Pulsar fuera del panel lo cierra.
     let dismiss = border(Element::Empty).background(Color::transparent()).on_tapped(store::close_search);
-    let card = border(search_panel(state))
-        .width(760.0)
+    let window = crate::layout::width();
+    let input: Element = match crate::layout::search_width() {
+        Some(_) => Element::Empty,
+        None => border(search_input(state)).margin(Thickness { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 }).into(),
+    };
+    let card = border(vstack((border(input), search_panel(state))))
+        .width(760.0_f64.min(window - 24.0))
         .max_height(620.0)
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Top)
@@ -405,52 +489,184 @@ const MAIL_TABS: [(MailTab, &str); 5] = [
     (MailTab::Help, "Ayuda"),
 ];
 
-/// Cinta de Correo con pestanas, al estilo del TabbedCommandBar del Community Toolkit y de Outlook.
+/// Lo que hay en la cinta.
+enum RibbonItem {
+    Tool(Box<fluent_tools::Tool>),
+    Separator,
+    /// Control propio, con lo que ocupa. Sin sitio desaparece: lo que hace esta tambien en otro boton.
+    Custom(Element, f64),
+}
+
+impl From<fluent_tools::Tool> for RibbonItem {
+    fn from(tool: fluent_tools::Tool) -> Self {
+        Self::Tool(Box::new(tool))
+    }
+}
+
+/// Hueco entre botones de la cinta.
+const RIBBON_SPACING: f64 = 2.0;
+
+/// Cinta de Correo con pestanas, como la simplificada de Office: siempre a la vista salvo que se
+/// elija ver solo las pestanas, y adaptada al ancho (textos, iconos y menu `···`).
 pub fn mail_ribbon(state: &AppState) -> Element {
     let current = state.mail_tab;
-    let tools = match current {
+    let tabs_only = state.settings.ribbon_tabs_only;
+    let items = match current {
         // Archivo ocupa la vista entera y ya trae su flecha para volver: sin cinta debajo.
         MailTab::File => Vec::new(),
+        _ if tabs_only && !state.ribbon_peek => Vec::new(),
         MailTab::Home => home_tools(state),
         MailTab::SendReceive => send_receive_tools(state),
         MailTab::View => view_tools(state),
         MailTab::Help => help_tools(),
     };
-    let tools: Vec<Element> = tools
-        .into_iter()
-        .enumerate()
-        .map(|(index, tool)| tool.with_key(format!("{current:?}-{index}")))
-        .collect();
-    let tabs: Vec<Element> = MAIL_TABS
-        .iter()
-        .map(|(tab, label)| {
-            let tab = *tab;
-            tab_header(label, current == tab, move || store::set_mail_tab(tab))
-        })
-        .collect();
-    let band: Element = if tools.is_empty() {
+    let mut tabs: Vec<Element> = vec![folders_toggle(state)];
+    tabs.extend(MAIL_TABS.iter().map(|(tab, label)| {
+        let tab = *tab;
+        tab_header(label, current == tab, move || store::press_mail_tab(tab))
+    }));
+    let band: Element = if items.is_empty() {
         Element::Empty
     } else {
-        ribbon_band(tools).margin(Thickness { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 }).into()
+        // Margenes de la tarjeta (16), su relleno (12), el borde (2) y la flecha de opciones (40).
+        let available = crate::layout::width() - crate::layout::RAIL - 70.0;
+        border(
+            grid((
+                ribbon_tools(items, available, &format!("{current:?}")),
+                border(ribbon_options(tabs_only)).vertical_alignment(VerticalAlignment::Center).grid_column(1),
+            ))
+            .columns([GridLength::Star(1.0), GridLength::Auto]),
+        )
+        .corner_radius(8.0)
+        .background(ThemeRef::CardBackground)
+        .border_brush(ThemeRef::CardStroke)
+        .border_thickness(Thickness::uniform(1.0))
+        .padding(Thickness { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 })
+        .margin(Thickness { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 })
+        .into()
     };
-    vstack((hstack(tabs).spacing(2.0).padding(Thickness::xy(8.0, 2.0)), band))
-    .into()
+    // Con la cinta recogida, la flecha para recuperarla queda junto a las pestanas.
+    let restore: Element = if tabs_only && !state.ribbon_peek { ribbon_options(true) } else { Element::Empty };
+    let tab_row = grid((hstack(tabs).spacing(2.0), border(restore).grid_column(1)))
+        .columns([GridLength::Star(1.0), GridLength::Auto])
+        .padding(Thickness { left: 8.0, top: 2.0, right: 12.0, bottom: if tabs_only && !state.ribbon_peek { 6.0 } else { 2.0 } });
+    vstack((tab_row, border(band))).into()
 }
 
-fn selection_toggle(state: &AppState) -> Element {
+/// Muestra u oculta las carpetas: en su columna si cabe y, si no, por encima de la lista.
+fn folders_toggle(state: &AppState) -> Element {
+    let wide = crate::layout::size() == crate::layout::Size::Wide;
+    let shown = if wide { !state.settings.hide_folder_pane } else { state.folders_open };
+    icon_tool(icons::FOLDERS_PANE, if shown { "Ocultar las carpetas" } else { "Mostrar las carpetas" })
+        .on_click(move || if wide { store::toggle_folder_pane() } else { store::toggle_folders_overlay() })
+        .into()
+}
+
+const RIBBON_ALWAYS: &str = "Mostrar siempre la cinta";
+const RIBBON_TABS_ONLY: &str = "Mostrar solo las pestañas";
+
+/// Flecha del final de la cinta, como "Opciones de presentacion de la cinta" de Office.
+fn ribbon_options(tabs_only: bool) -> Element {
+    icon_tool(icons::CHEVRON_DOWN, "Opciones de la cinta")
+        .menu_without_arrow(
+            vec![choice(RIBBON_ALWAYS, !tabs_only), choice(RIBBON_TABS_ONLY, tabs_only)],
+            |label: String| store::set_ribbon_tabs_only(label == RIBBON_TABS_ONLY),
+        )
+        .into()
+}
+
+/// Los botones que caben, y `···` con el resto.
+fn ribbon_tools(mut items: Vec<RibbonItem>, available: f64, scope: &str) -> Element {
+    use crate::layout::{Extent, Show, fit_ribbon};
+
+    let extents = |items: &[RibbonItem]| -> Vec<Extent> {
+        items
+            .iter()
+            .map(|item| {
+                let extent = match item {
+                    RibbonItem::Tool(tool) => tool.extent(),
+                    RibbonItem::Separator => Extent { full: 9.0, icon: 9.0 },
+                    RibbonItem::Custom(_, width) => Extent { full: *width, icon: *width },
+                };
+                Extent { full: extent.full + RIBBON_SPACING, icon: extent.icon + RIBBON_SPACING }
+            })
+            .collect()
+    };
+    // Lo primero que se sacrifica son los cuadros de texto, antes que los nombres de los botones.
+    if extents(&items).iter().map(|item| item.full).sum::<f64>() > available {
+        items.retain(|item| !matches!(item, RibbonItem::Custom(..)));
+    }
+    let show = fit_ribbon(&extents(&items), available, 40.0);
+    // Al cambiar el reparto se monta la cinta entera: Reactor desordena los botones si cambian
+    // varias claves a la vez.
+    let layout_key = format!("cinta:{scope}:{}", show.iter().map(|show| match show { Show::Full => 't', Show::Icon => 'i', Show::Overflow => 'm' }).collect::<String>());
+
+    let mut shown: Vec<Element> = Vec::new();
+    let mut separators: Vec<usize> = Vec::new();
+    let mut entries: Vec<context_menu::Entry> = Vec::new();
+    let mut actions: Vec<(String, Rc<dyn Fn()>)> = Vec::new();
+    for (index, (item, show)) in items.into_iter().zip(show).enumerate() {
+        match (item, show) {
+            (RibbonItem::Separator, Show::Overflow) => {
+                if !entries.is_empty() && !matches!(entries.last(), Some(context_menu::Entry::Separator)) {
+                    entries.push(context_menu::Entry::Separator);
+                }
+            }
+            (RibbonItem::Tool(tool), Show::Overflow) => {
+                let (entry, what) = tool.into_entry();
+                entries.push(entry);
+                actions.extend(what);
+            }
+            (RibbonItem::Custom(..), Show::Overflow) => {}
+            (RibbonItem::Separator, _) => {
+                separators.push(shown.len());
+                shown.push(group_separator().with_key(format!("{scope}-{index}")));
+            }
+            (RibbonItem::Custom(element, _), _) => shown.push(element.with_key(format!("{scope}-{index}"))),
+            (RibbonItem::Tool(tool), Show::Icon) => shown.push(tool.compact().build().with_key(format!("{scope}-{index}-icono"))),
+            (RibbonItem::Tool(tool), Show::Full) => shown.push(tool.build().with_key(format!("{scope}-{index}"))),
+        }
+    }
+    // Nada que separar al final.
+    while separators.last().is_some_and(|index| index + 1 == shown.len()) {
+        separators.pop();
+        shown.pop();
+    }
+    while matches!(entries.last(), Some(context_menu::Entry::Separator)) {
+        entries.pop();
+    }
+    if !entries.is_empty() {
+        let actions = Rc::new(actions);
+        shown.push(
+            icon_tool(icons::MORE, "Más opciones")
+                .on_click(move || {
+                    let actions = actions.clone();
+                    context_menu::show(entries.clone(), None, move |label| {
+                        if let Some((_, action)) = actions.iter().find(|(name, _)| *name == label) {
+                            action();
+                        }
+                    });
+                })
+                .build()
+                .with_key(format!("{scope}-mas")),
+        );
+    }
+    grid((ribbon_scroller(shown).with_key(layout_key),)).into()
+}
+
+fn selection_toggle(state: &AppState) -> fluent_tools::Tool {
     tool(icons::SELECT, "Seleccionar")
         .tooltip("Seleccionar varios")
         .enabled(!state.unified_inbox)
         .checked(state.selection_mode)
         .on_click(store::toggle_selection_mode)
-        .into()
 }
 
-fn sync_all_button() -> Element {
+fn sync_all_button() -> fluent_tools::Tool {
     tool(icons::SYNC, "Enviar y recibir")
+        .tint(context_menu::GREEN)
         .tooltip("Enviar y recibir todas las carpetas (F5)")
         .on_click(store::sync_all)
-        .into()
 }
 
 /// Opcion de un menu desplegable: la elegida lleva la marca.
@@ -458,13 +674,14 @@ fn choice(label: &str, chosen: bool) -> CommandBarCommandDef {
     if chosen { app_bar_button_icon(label, Symbol::Accept) } else { app_bar_button(label) }
 }
 
-fn home_tools(state: &AppState) -> Vec<Element> {
+fn home_tools(state: &AppState) -> Vec<RibbonItem> {
     let targets = store::shortcut_targets(state);
     let idle = !state.compose.open;
     let any = idle && !targets.is_empty();
     let opened = idle && state.selected_message().is_some();
     let (delete_ids, archive_ids, read_ids, flag_ids, move_ids) = (targets.clone(), targets.clone(), targets.clone(), targets.clone(), targets);
     let snooze_menu = tool(icons::SNOOZE, "Posponer")
+        .tint(context_menu::PURPLE)
         .tooltip("Ocultar hasta más tarde: vuelve sin leer y te avisa")
         .enabled(any && state.list_filter != ListFilter::Snoozed)
         .menu(
@@ -487,7 +704,7 @@ fn home_tools(state: &AppState) -> Vec<Element> {
         })
         .unwrap_or_default();
     let folder_items = folders.iter().map(|(name, _)| app_bar_button_icon(name.clone(), fluent(icons::FOLDER))).collect();
-    let move_menu = tool(icons::MOVE, "Mover").tooltip("Mover a otra carpeta").enabled(any).menu(folder_items, move |name: String| {
+    let move_menu = tool(icons::MOVE, "Mover").tint(context_menu::BLUE).tooltip("Mover a otra carpeta").enabled(any).menu(folder_items, move |name: String| {
         if let Some((_, id)) = folders.iter().find(|(label, _)| *label == name) {
             store::move_to_folder(move_ids.clone(), id.clone());
         }
@@ -514,39 +731,43 @@ fn home_tools(state: &AppState) -> Vec<Element> {
     .margin(Thickness::xy(4.0, 0.0));
 
     vec![
+        tool(icons::EDIT, "Nuevo correo").tooltip("Nuevo correo (Ctrl+N)").filled().on_click(store::start_compose).into(),
+        RibbonItem::Separator,
         tool(icons::DELETE, "Eliminar")
+            .tint(context_menu::RED)
             .tooltip("Eliminar (Supr)")
             .enabled(any)
             .on_click(move || store::delete_messages(delete_ids.clone()))
             .into(),
-        tool(icons::ARCHIVE, "Archivar").enabled(any).on_click(move || store::archive_messages(archive_ids.clone())).into(),
+        tool(icons::ARCHIVE, "Archivar").tint(context_menu::GREEN).enabled(any).on_click(move || store::archive_messages(archive_ids.clone())).into(),
         move_menu.into(),
-        group_separator(),
-        icon_tool(icons::REPLY, "Responder (Ctrl+R)").enabled(opened).on_click(|| store::start_reply(false)).into(),
-        icon_tool(icons::REPLY_ALL, "Responder a todos (Ctrl+Mayús+R)").enabled(opened).on_click(|| store::start_reply(true)).into(),
-        icon_tool(icons::FORWARD, "Reenviar (Ctrl+F)").enabled(opened).on_click(store::start_forward).into(),
-        group_separator(),
-        tool(icons::READ, "No leído/Leído").enabled(any).on_click(move || store::toggle_read(read_ids.clone())).into(),
+        RibbonItem::Separator,
+        icon_tool(icons::REPLY, "Responder (Ctrl+R)").tint(context_menu::PURPLE).enabled(opened).on_click(|| store::start_reply(false)).into(),
+        icon_tool(icons::REPLY_ALL, "Responder a todos (Ctrl+Mayús+R)").tint(context_menu::PURPLE).enabled(opened).on_click(|| store::start_reply(true)).into(),
+        icon_tool(icons::FORWARD, "Reenviar (Ctrl+F)").tint(context_menu::BLUE).enabled(opened).on_click(store::start_forward).into(),
+        RibbonItem::Separator,
+        tool(icons::READ, "No leído/Leído").tint(context_menu::BLUE).enabled(any).on_click(move || store::toggle_read(read_ids.clone())).into(),
         tool(icons::FLAG, "Marcar")
+            .tint(context_menu::ORANGE)
             .tooltip("Marcar para seguimiento o quitar la marca (Insert)")
             .enabled(any)
             .on_click(move || store::toggle_flag(flag_ids.clone()))
             .into(),
         snooze_menu.into(),
-        later_menu(state),
+        later_menu(state).into(),
         filter_menu.into(),
-        group_separator(),
-        people.into(),
-        icon_tool(icons::ADDRESS_BOOK, "Libreta de direcciones").on_click(|| store::set_page(AppPage::Contacts)).into(),
-        group_separator(),
-        selection_toggle(state),
-        sync_all_button(),
+        RibbonItem::Separator,
+        RibbonItem::Custom(people.into(), 188.0),
+        icon_tool(icons::ADDRESS_BOOK, "Libreta de direcciones").tint(context_menu::BLUE).on_click(|| store::set_page(AppPage::Contacts)).into(),
+        RibbonItem::Separator,
+        selection_toggle(state).into(),
+        sync_all_button().into(),
     ]
 }
 
 /// Lo que espera en el tiempo: envios programados, pospuestos y correos sin respuesta. Pulsar
 /// uno lo abre para editarlo, lo devuelve ya a la bandeja o quita el recordatorio.
-fn later_menu(state: &AppState) -> Element {
+fn later_menu(state: &AppState) -> fluent_tools::Tool {
     let now = store::later::local_now();
     let later = &state.later;
     let subject = |text: &str| one_line(if text.trim().is_empty() { "(Sin asunto)" } else { text }, 44);
@@ -581,24 +802,23 @@ fn later_menu(state: &AppState) -> Element {
                 action();
             }
         })
-        .into()
 }
 
-fn send_receive_tools(state: &AppState) -> Vec<Element> {
+fn send_receive_tools(state: &AppState) -> Vec<RibbonItem> {
     let can_load_more = state.selected_mail().is_some() && !state.offline;
     vec![
-        sync_all_button(),
+        sync_all_button().into(),
         tool(icons::REFRESH, "Actualizar carpeta").enabled(!state.offline).on_click(store::refresh_selected).into(),
         tool(icons::DOWNLOAD, "Descargar más mensajes").enabled(can_load_more).on_click(store::load_more).into(),
-        group_separator(),
+        RibbonItem::Separator,
         tool(icons::PROGRESS, "Mostrar progreso").note(store::sync_progress(state)).into(),
-        pending_move_menu(state),
-        group_separator(),
+        pending_move_menu(state).into(),
+        RibbonItem::Separator,
         tool(icons::AIRPLANE, "Trabajar sin conexión").checked(state.offline).on_click(store::toggle_offline).into(),
     ]
 }
 
-fn pending_move_menu(state: &AppState) -> Element {
+fn pending_move_menu(state: &AppState) -> fluent_tools::Tool {
     let actions: Vec<_> = state.settings.accounts.iter().flat_map(|account| {
         state.mail.get(&account.id).into_iter().flat_map(move |mail| mail.pending_moves.iter().map(move |item| {
             let subject = if item.message.subject.is_empty() { "(Sin asunto)" } else { item.message.subject.as_str() };
@@ -615,7 +835,6 @@ fn pending_move_menu(state: &AppState) -> Element {
                 store::show_pending_move(account.clone(), *sequence);
             }
         })
-        .into()
 }
 
 pub fn pending_move_dialog(state: &AppState) -> Element {
@@ -647,7 +866,7 @@ pub fn pending_move_dialog(state: &AppState) -> Element {
         .into()
 }
 
-fn view_tools(state: &AppState) -> Vec<Element> {
+fn view_tools(state: &AppState) -> Vec<RibbonItem> {
     let pages = [
         ("Correo", icons::MAIL, AppPage::Mail),
         ("Calendario", icons::CALENDAR, AppPage::Calendar),
@@ -686,10 +905,10 @@ fn view_tools(state: &AppState) -> Vec<Element> {
     let html = state.settings.html_view;
     vec![
         change_view.into(),
-        group_separator(),
+        RibbonItem::Separator,
         arrange.into(),
         tool(icons::SORT, "Orden inverso").checked(state.settings.sort_reverse).on_click(store::toggle_sort_reverse).into(),
-        group_separator(),
+        RibbonItem::Separator,
         tool(icons::DENSITY, "Usar espaciado más estrecho")
             .checked(state.settings.compact_list)
             .on_click(store::toggle_compact_list)
@@ -700,13 +919,13 @@ fn view_tools(state: &AppState) -> Vec<Element> {
             .checked(state.settings.show_my_day)
             .on_click(store::toggle_my_day)
             .into(),
-        group_separator(),
+        RibbonItem::Separator,
         tool(icons::CODE, "Formato HTML").checked(html).on_click(move || store::set_html_view(!html)).into(),
         tool(icons::PICTURES, "Mostrar imágenes").enabled(can_show_images).on_click(store::allow_remote_images).into(),
     ]
 }
 
-fn help_tools() -> Vec<Element> {
+fn help_tools() -> Vec<RibbonItem> {
     vec![
         tool(icons::HELP, "Ayuda").on_click(|| store::show_help_dialog(Some(HelpDialog::Help))).into(),
         tool(icons::SUPPORT, "Ponerse en contacto con el soporte técnico").on_click(|| store::open_uri(STORE_PRODUCT)).into(),
@@ -714,7 +933,7 @@ fn help_tools() -> Vec<Element> {
             .tooltip("Abre la carpeta con el registro de errores")
             .on_click(store::open_data_folder)
             .into(),
-        group_separator(),
+        RibbonItem::Separator,
         tool(icons::COMMENT, "Comentarios")
             .tooltip("Valorar Pulse Mail en Microsoft Store")
             .on_click(|| store::open_uri(STORE_REVIEW))
@@ -791,7 +1010,7 @@ fn account_info(state: &AppState) -> Element {
     let settings_tile = {
         let account = account.clone();
         info_tile("\u{E77B}", "Configuración de la cuenta", move || {
-            store::set_page(AppPage::Accounts);
+            store::open_settings(store::SettingsSection::Accounts);
             if let Some(account) = account.clone() {
                 store::form_edit(account);
             }
@@ -821,7 +1040,7 @@ fn account_info(state: &AppState) -> Element {
             .into(),
         ),
         info_card(
-            info_tile("\u{EA8F}", "Avisos y alertas", || store::set_page(AppPage::Settings)),
+            info_tile("\u{EA8F}", "Avisos y alertas", || store::open_settings(store::SettingsSection::Notifications)),
             "Avisos y alertas",
             "Elige qué avisos muestra Windows al llegar correo, antes de tus citas y con las tareas del día, y el número sobre el icono de la barra de tareas.",
             Element::Empty,
@@ -875,16 +1094,17 @@ fn info_tile(icon: &str, label: &str, on_tap: impl Fn() + 'static) -> Element {
 }
 
 fn info_card(tile: Element, title: &str, detail: &str, extra: Element) -> Element {
-    grid((
-        tile,
-        vstack((
-            text_block(title.to_string()).font_size(20.0).semibold(),
-            text_block(detail.to_string()).font_size(14.0).wrap(),
-            extra,
-        ))
-        .spacing(6.0)
-        .grid_column(1),
+    let text = vstack((
+        text_block(title.to_string()).font_size(20.0).semibold().wrap(),
+        text_block(detail.to_string()).font_size(14.0).wrap(),
+        extra,
     ))
+    .spacing(6.0);
+    // Estrecha, el texto va debajo del boton.
+    if crate::layout::size() == crate::layout::Size::Narrow {
+        return vstack((tile, text)).spacing(8.0).into();
+    }
+    grid((tile, text.grid_column(1)))
     .columns([GridLength::Auto, GridLength::Star(1.0)])
     .column_spacing(24.0)
     .into()
@@ -904,7 +1124,19 @@ Ctrl+Intro  Enviar el correo que estás escribiendo\n\n\
 En la lista, desliza un correo a la izquierda o a la derecha para eliminarlo o archivarlo (se elige en Configuración).\n\
 El buscador de arriba busca en el correo ya descargado de todas tus cuentas, en los adjuntos y en tus contactos.";
 
-const NEWS_TEXT: &str = "0.2.38\n\
+/// Novedades, dentro de Configuración › Acerca de.
+pub fn news_card() -> Element {
+    card(vstack((text_block("Novedades").semibold(), text_block(NEWS_TEXT).foreground(ThemeRef::SecondaryText).wrap())).spacing(6.0)).into()
+}
+
+const NEWS_TEXT: &str = "0.2.39\n\
+· Diseño en tarjetas, con fondos a elegir y la visibilidad que prefieras (Configuración › Apariencia).\n\
+· La cinta está siempre a la vista, con iconos de color, y se adapta al ancho: lo que no cabe pasa al botón ···. La flecha del final deja solo las pestañas.\n\
+· La ventana puede ser mucho más estrecha: las carpetas se abren por encima y el correo ocupa todo el sitio.\n\
+· Los correos sin leer se distinguen mejor, y cada remitente tiene su avatar.\n\
+· Las cuentas están en Configuración, que ahora tiene buscador y secciones de Apariencia, Notificaciones y Acerca de.\n\
+· Pasar de un correo a otro: flechas arriba y abajo, sin saltos en la lista y con el siguiente ya preparado.\n\n\
+0.2.38\n\
 · Al pulsar Intro en el buscador, la lista muestra lo encontrado en todas las carpetas y cuentas, también lo que solo está en el servidor. Cada correo dice su cuenta y su carpeta.\n\
 · «Todo el correo» o solo la carpeta abierta, con un clic.\n\
 · La búsqueda en el servidor pregunta a todas las cuentas a la vez y ya no falla con servidores IMAP que avisan del progreso.\n\n\

@@ -1,12 +1,14 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod ai_views;
+mod backdrop;
 mod calendar_views;
 mod connectors;
 mod digest_view;
 mod gestures;
 mod html;
 mod intelligence;
+mod layout;
 mod mail_menu;
 mod context_menu;
 mod menu_bindings;
@@ -74,10 +76,10 @@ fn main() -> Result<()> {
     app_builder
         .title("Pulse Mail")
         .inner_size(1360.0, 860.0)
-        // Los paneles de cuentas y lista tienen ancho fijo: el lector necesita sitio tras ellos.
+        // Por debajo de esto ya no cabe ni una sola columna (ver `layout`).
         .inner_constraints(InnerConstraints {
-            min_width: Some(1000.0),
-            min_height: Some(600.0),
+            min_width: Some(560.0),
+            min_height: Some(500.0),
             ..Default::default()
         })
         .backdrop(Backdrop::Mica)
@@ -107,12 +109,14 @@ fn app(cx: &mut RenderCx) -> Element {
     webhost::sync(&state);
     notify::set_unread_badge(if state.settings.taskbar_badge { state.inbox_unread() } else { 0 });
 
+    let dpi = f64::from(cx.use_dpi());
+    layout::set_window(cx.use_inner_size().width, dpi / 96.0);
+
     let content: Element = match state.page {
         AppPage::Mail => mail_view(&state),
         AppPage::Calendar => calendar_view(&state),
         AppPage::Contacts => contacts_view(&state),
         AppPage::Tasks => tasks_view(&state),
-        AppPage::Accounts => accounts_view(&state),
         AppPage::Signatures => signatures_view(&state),
         AppPage::Settings => settings_view(&state),
     };
@@ -129,7 +133,6 @@ fn app(cx: &mut RenderCx) -> Element {
             NavViewItem::new("Calendario").tag("calendar").icon(Symbol::Calendar),
             NavViewItem::new("Contactos").tag("contacts").icon(Symbol::Contact),
             NavViewItem::new("Tareas").tag("tasks").icon(Symbol::Accept),
-            NavViewItem::new("Cuentas").tag("accounts").icon(Symbol::People),
             NavViewItem::new("Firmas").tag("signatures").icon(Symbol::Edit),
             NavViewItem::new("Configuración").tag("settings").icon(Symbol::Setting),
         ],
@@ -147,8 +150,20 @@ fn app(cx: &mut RenderCx) -> Element {
 
     // Barra de titulo propia de WinUI con el buscador en el centro, como Outlook. Reactor la
     // conecta con la ventana al encontrarla en la raiz.
-    let title_bar = TitleBar::new("Pulse Mail").content(chrome::search_box(&state)).tall(true);
-    grid((title_bar, navigation.grid_row(1), chrome::search_layer(&state).grid_row(1)))
+    // El nombre de la app sobra: en su sitio va el logo, alineado con los iconos de la barra lateral.
+    let title_bar = TitleBar::new("").content(chrome::search_box(&state)).footer(chrome::title_tools(&state)).tall(true);
+    let logo = border(backdrop::logo(26.0))
+        .width(layout::RAIL)
+        .height(48.0)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .tooltip("Pulse Mail");
+    grid((
+        backdrop::layer(&state.settings).grid_row_span(2),
+        title_bar,
+        logo,
+        navigation.grid_row(1),
+        chrome::search_layer(&state).grid_row(1),
+    ))
         .rows([GridLength::Auto, GridLength::Star(1.0)])
         .into()
 }
@@ -212,6 +227,26 @@ fn notice_bar(notice: &Option<Notice>) -> Element {
     bar.message(notice.text.clone()).is_closable(false).into()
 }
 
+/// Aviso del correo, que se puede cerrar sin esperar a abrir otro mensaje.
+fn closable_notice(notice: &Option<Notice>) -> Element {
+    let Some(notice) = notice else {
+        return Element::Empty;
+    };
+    let bar = match notice.severity {
+        Severity::Info => InfoBar::new("").informational(),
+        Severity::Success => InfoBar::new("").success(),
+        Severity::Warning => InfoBar::new("").warning(),
+        Severity::Error => InfoBar::new("").error(),
+    };
+    // Con clave: cerrado uno, el siguiente tiene que volver a abrirse.
+    grid((bar
+        .message(notice.text.clone())
+        .is_closable(true)
+        .on_closed(store::dismiss_notice)
+        .with_key(format!("aviso:{}", notice.text)),))
+    .into()
+}
+
 fn empty_state(title_text: &str, detail: &str) -> Border {
     border(
         vstack((
@@ -267,32 +302,66 @@ fn mail_view(state: &AppState) -> Element {
         reading_pane(state)
     };
 
+    let composing = state.compose.open && !state.compose.popped;
+    let reading = composing || state.selected_message().is_some() || state.external_mail.is_some();
+    let columns = layout::columns(layout::width(), state.settings.hide_folder_pane, state.settings.show_my_day, reading);
+    let length = |width: Option<f64>| width.map_or(GridLength::Star(1.0), GridLength::Pixel);
+    let settings = &state.settings;
+    let shown = |visible: bool, build: &dyn Fn() -> Element| if visible { build() } else { Element::Empty };
+    // Cada zona es una tarjeta. Las que no caben siguen en su columna, vacias: si aparecieran y
+    // desaparecieran, las demas cambiarian de sitio y se volverian a montar (el lector incluido).
     let panes = grid((
         Element::Empty,
-        accounts_sidebar(state).grid_column(1),
-        mail_list_pane(state).grid_column(2),
-        right_panel.grid_column(3),
-        my_day_panel(state).grid_column(4),
+        border(shown(columns.folders > 0.0, &|| backdrop::pane(accounts_sidebar(state), settings).into())).grid_column(1),
+        backdrop::pane(mail_list_pane(state), settings).grid_column(2),
+        backdrop::pane(right_panel, settings).grid_column(3),
+        border(shown(columns.my_day > 0.0, &|| backdrop::pane(my_day_panel(state), settings).into())).grid_column(4),
     ))
     .columns([
         GridLength::Pixel(0.0),
-        GridLength::Pixel(if state.settings.hide_folder_pane { 0.0 } else { 260.0 }),
-        GridLength::Pixel(400.0),
-        GridLength::Star(1.0),
-        GridLength::Pixel(if state.settings.show_my_day { 300.0 } else { 0.0 }),
-    ]);
+        GridLength::Pixel(columns.folders),
+        length(columns.list),
+        length(columns.reader),
+        GridLength::Pixel(columns.my_day),
+    ])
+    .padding(Thickness { left: 5.0, top: 0.0, right: 5.0, bottom: 5.0 });
+    // Con una sola columna, la forma de volver del correo a la lista.
+    let back: Element = if layout::size() == layout::Size::Narrow && reading && !composing {
+        fluent::tool("\u{E72B}", "Volver a la lista").on_click(store::show_inbox_digest).build()
+    } else {
+        Element::Empty
+    };
     let view = grid((
         chrome::mail_ribbon(state),
-        panes.grid_row(1),
-        chrome::backstage_layer(state).grid_row(1),
+        border(back).margin(Thickness::xy(8.0, 0.0)).horizontal_alignment(HorizontalAlignment::Left).grid_row(1),
+        panes.grid_row(2),
+        folders_overlay(state).grid_row(2),
+        chrome::backstage_layer(state).grid_row(1).grid_row_span(2),
     ))
-    .rows([GridLength::Auto, GridLength::Star(1.0)]);
+    .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)]);
     let keys = if state.compose.open && !state.compose.popped { &COMPOSE_KEYS } else { &MAIL_KEYS };
     let view = keys.with(|keys| keys.iter().cloned().fold(view, Grid::keyboard_accelerator));
     // Los dialogos no ocupan sitio visible y Reactor calcula mal las posiciones cuando comparten
     // rejilla con un panel que cambia de tipo (el lector y el aviso sin seleccion se apilaban).
     // Van en una rejilla propia que no cambia nunca, como en Cuentas.
     border(grid((mail_dialogs(state), view))).into()
+}
+
+/// Carpetas por encima de la lista, cuando la ventana es demasiado estrecha para su columna.
+fn folders_overlay(state: &AppState) -> Element {
+    if !state.folders_open || layout::size() == layout::Size::Wide {
+        return border(Element::Empty).into();
+    }
+    let dismiss = border(Element::Empty).background(Color::transparent()).on_tapped(store::toggle_folders_overlay);
+    let card = border(accounts_sidebar(state))
+        .width(280.0)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .margin(Thickness { left: 8.0, top: 3.0, right: 0.0, bottom: 8.0 })
+        .corner_radius(8.0)
+        .background(ThemeRef::SolidBackground)
+        .border_brush(ThemeRef::SurfaceStroke)
+        .border_thickness(Thickness::uniform(1.0));
+    border(grid((dismiss, card))).into()
 }
 
 thread_local! {
@@ -302,13 +371,27 @@ thread_local! {
         vec![KeyboardAccelerator::new(VirtualKey::Enter, VirtualKeyModifiers::Control, webhost::send)];
 }
 
+thread_local! {
+    /// Las flechas van ademas en las propias filas: tras pulsar un correo el foco esta dentro de la
+    /// lista, y su `ScrollViewer` se quedaba la tecla para desplazarse antes de que llegara a la vista.
+    static LIST_KEYS: Vec<KeyboardAccelerator> = vec![
+        KeyboardAccelerator::new(VirtualKey::Down, VirtualKeyModifiers::None, || store::handle_key("next", false)),
+        KeyboardAccelerator::new(VirtualKey::Up, VirtualKeyModifiers::None, || store::handle_key("previous", false)),
+    ];
+}
+
 /// Mismos atajos que Outlook. Con el redactor cerrado no hay riesgo de borrar mientras se escribe:
 /// el buscador se comprueba en `store::handle_key`.
 fn mail_shortcuts() -> Vec<KeyboardAccelerator> {
     let none = VirtualKeyModifiers::None;
     let control = VirtualKeyModifiers::Control;
     let control_shift = VirtualKeyModifiers(control.0 | VirtualKeyModifiers::Shift.0);
-    let keys: [(VirtualKey, VirtualKeyModifiers, &'static str, bool); 9] = [
+    let keys: [(VirtualKey, VirtualKeyModifiers, &'static str, bool); 13] = [
+        (VirtualKey::Down, none, "next", false),
+        (VirtualKey::Up, none, "previous", false),
+        // Ctrl+. y Ctrl+, (teclas OEM): como las flechas, pero tambien desde dentro de un correo.
+        (VirtualKey(190), control, "next", false),
+        (VirtualKey(188), control, "previous", false),
         // Insertar: marcar para seguimiento, como en Outlook.
         (VirtualKey::Insert, none, "insert", false),
         (VirtualKey::Delete, none, "delete", false),
@@ -504,24 +587,34 @@ fn accounts_sidebar(state: &AppState) -> Element {
 
     grid((
         vstack((
-            button("Nuevo correo")
-                .icon(Symbol::Edit)
-                .accent()
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .on_click(store::start_compose),
-            button("Bandeja unificada")
-                .icon(Symbol::Mail)
-                .enabled(!state.unified_inbox && !state.settings.accounts.is_empty())
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .on_click(|| store::focus_account("")),
-        )).spacing(6.0).margin(Thickness::uniform(12.0)),
+            // En Inicio, "Nuevo correo" ya esta en la cinta: aqui solo cuando la cinta no lo enseña.
+            border(if state.mail_tab != MailTab::Home || state.settings.ribbon_tabs_only {
+                button("Nuevo correo")
+                    .icon(Symbol::Edit)
+                    .accent()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .on_click(store::start_compose)
+                    .into()
+            } else {
+                Element::Empty
+            }),
+            grid((if state.settings.accounts.len() > 1 {
+                fluent::tool("\u{E774}", "Bandeja unificada")
+                    .wide()
+                    .checked(state.unified_inbox)
+                    .on_click(|| store::focus_account(""))
+                    .build()
+                    .with_key(format!("unificada:{}", state.unified_inbox))
+            } else {
+                Element::Empty
+            },)),
+        )).spacing(4.0).margin(Thickness { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }),
         scroll_viewer(vstack(sections).spacing(10.0).padding(Thickness::xy(8.0, 0.0))).grid_row(1),
-        border(fluent::tool(icons::SETTING, "Gestionar cuentas").wide().on_click(|| store::set_page(AppPage::Accounts)).build())
+        border(fluent::tool(icons::ADD, "Añadir cuenta").wide().on_click(store::begin_add_account).build())
             .margin(Thickness::uniform(8.0))
             .grid_row(2),
     ))
     .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-    .background(ThemeRef::LayerFill)
     .into()
 }
 
@@ -751,6 +844,10 @@ fn mail_list_pane(state: &AppState) -> Element {
     } else {
         format!("{} de {total}", rows.len())
     };
+    // El aviso que solo repite ese mismo error sobra.
+    let repeated = error.as_deref().zip(state.notice.as_ref()).is_some_and(|(error, notice)| {
+        notice.text.contains(error.rsplit(" · ").next().unwrap_or(error))
+    });
     let error_bar: Element = match error {
         Some(error) => InfoBar::new("Sin sincronizar")
             .message(format!("{error} Se muestra el último correo guardado."))
@@ -761,7 +858,7 @@ fn mail_list_pane(state: &AppState) -> Element {
     };
     let can_load_more = !everywhere && (rows.len() < total || (!state.offline && state.server_has_more()));
     // Con el redactor abierto el aviso se ve alli, junto a lo que se esta enviando.
-    let list_notice = if state.compose.open { &None } else { &state.notice };
+    let list_notice = if state.compose.open || repeated { &None } else { &state.notice };
 
     grid((
         vstack((
@@ -785,13 +882,17 @@ fn mail_list_pane(state: &AppState) -> Element {
             } else {
                 search_scope(state, everywhere)
             },
-            error_bar,
             auto_reply_banner(state),
-            notice_bar(list_notice),
         ))
         .spacing(8.0)
         .padding(Thickness::uniform(12.0)),
         mail_list(state, &rows, syncing).grid_row(1),
+        // Los avisos salen debajo de la lista: encima la empujaban al abrir un correo, y el clic
+        // siguiente caia en otra fila.
+        vstack((border(error_bar), border(closable_notice(list_notice))))
+            .spacing(4.0)
+            .margin(Thickness::xy(12.0, 0.0))
+            .grid_row(2),
         if everywhere { Element::Empty } else { button(if can_load_more {
             "Cargar correos anteriores".to_string()
         } else {
@@ -801,10 +902,9 @@ fn mail_list_pane(state: &AppState) -> Element {
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .margin(Thickness::uniform(12.0))
         .on_click(store::load_more)
-        .grid_row(2).into() },
+        .grid_row(3).into() },
     ))
-    .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-    .background(ThemeRef::CardBackground)
+    .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
     .into()
 }
 
@@ -970,8 +1070,6 @@ fn category_tab(label: &str, value: &'static str, active: bool) -> Element {
         .corner_radius(14.0)
         .background(if active { BrushBinding::from(ThemeRef::Accent) } else { BrushBinding::from(Color::transparent()) })
         .on_tapped(move || store::set_category_filter(value))
-        // El fondo de tema no se repinta al cambiar: cada estado es otro control.
-        .with_key(format!("categoria:{value}:{active}"))
         .into()
 }
 
@@ -979,13 +1077,15 @@ fn category_filter(state: &AppState) -> Element {
     if !state.category_filter_active() {
         return Element::Empty;
     }
-    border(
-        hstack((
-            category_tab("Prioritarios", "focused", state.category_filter != "other"),
-            category_tab("Otros", "other", state.category_filter == "other"),
-        ))
-        .spacing(2.0),
-    )
+    let other = state.category_filter == "other";
+    border(grid((hstack((
+        category_tab("Prioritarios", "focused", !other),
+        category_tab("Otros", "other", other),
+    ))
+    .spacing(2.0)
+    // El fondo de tema no se repinta al cambiar: cada estado es otro control. La clave va en el
+    // conjunto, porque dos claves que cambian a la vez descolocan las pestanas.
+    .with_key(format!("categorias:{other}")),)))
     .padding(Thickness::uniform(2.0))
     .corner_radius(16.0)
     .border_thickness(Thickness::uniform(1.0))
@@ -1015,6 +1115,7 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
     }
 
     let now = Local::now();
+    let width = layout::list_width();
     let color = selection_color(state);
     let mut rows: Vec<Element> = Vec::with_capacity(messages.len() + 8);
     let mut current_group = String::new();
@@ -1053,6 +1154,8 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
             swipe_left: state.settings.swipe_left,
             swipe_right: state.settings.swipe_right,
             compact: state.settings.compact_list,
+            width,
+            photo: state.photo_for(model::recipient_address(&message.sender)),
             mentioned: account.is_some_and(|account| services::mentions_me(message, &account.display_name, account.from_address())),
             account_id: account_id.to_string(),
             activity: activity.for_message(message),
@@ -1094,7 +1197,11 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
         rows.push(border(Element::Custom(CustomElementHandle::new(PagingSurface(marshaller))))
             .height(0.0).with_key("cargar-al-desplazar").into());
     }
-    scroll_viewer(vstack(rows).padding(Thickness { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 }))
+    let mut rows = grid((vstack(rows).padding(Thickness { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 }),));
+    if !state.compose.open || state.compose.popped {
+        rows = LIST_KEYS.with(|keys| keys.iter().cloned().fold(rows, Grid::keyboard_accelerator));
+    }
+    scroll_viewer(rows)
         .with_key(format!("lista:{scope}:{view}:{}", state.category_filter))
         .into()
 }
@@ -1167,6 +1274,9 @@ struct MailRowProps {
     swipe_left: SwipeAction,
     swipe_right: SwipeAction,
     compact: bool,
+    /// Ancho de la lista, para cortar los textos a lo que cabe.
+    width: f64,
+    photo: Option<String>,
     /// Te mencionan con @ en el texto.
     mentioned: bool,
     account_id: String,
@@ -1274,13 +1384,11 @@ impl Component<MailRowProps> for MailRow {
         } else {
             BrushBinding::from(Color::transparent())
         };
-        let mark = match (selection_mode, props.is_checked) {
-            (true, true) => "☑ ",
-            (true, false) => "☐ ",
-            _ => "",
-        };
-        let sender = line(format!("{mark}{}", one_line(&sender_display_name(&message.sender), 38))).font_size(14.0);
-        let subject = line(one_line(&message.subject, 44)).font_size(12.5);
+        let avatar_size = if props.compact { 26.0 } else { 34.0 };
+        // Margenes de la tarjeta y de la lista, raya de no leido, relleno de la fila y avatar.
+        let room = props.width - 60.0 - avatar_size;
+        let date_room = layout::text_width(&props.date, 12.5) + 10.0;
+        let subject = line(layout::clip(&message.subject, room - date_room, if message.unread { 13.5 } else { 12.8 })).font_size(12.5);
         let date = line(props.date.clone()).font_size(11.5);
         let (subject, date) = if message.unread {
             (subject.semibold().foreground(ThemeRef::AccentText), date.semibold().foreground(ThemeRef::AccentText))
@@ -1330,6 +1438,25 @@ impl Component<MailRowProps> for MailRow {
         if message.has_attachments {
             marks.push(glyph("\u{E723}", 13.0).foreground(ThemeRef::SecondaryText).vertical_alignment(VerticalAlignment::Center).into());
         }
+        let sender_name = sender_display_name(&message.sender);
+        let sender_room = room - 28.0 - 19.0 * marks.len() as f64;
+        let sender = line(layout::clip(&sender_name, sender_room, if message.unread { 15.0 } else { 14.3 })).font_size(14.0);
+        let sender = if message.unread { sender.semibold() } else { sender };
+        // Al seleccionar varios, la casilla ocupa el sitio del avatar, como en el nuevo Outlook.
+        let portrait: Element = if selection_mode {
+            let (icon, brush) = if props.is_checked {
+                ("\u{E73A}", BrushBinding::from(ThemeRef::Accent))
+            } else {
+                ("\u{E739}", BrushBinding::from(ThemeRef::SecondaryText))
+            };
+            border(glyph(icon, 18.0).foreground(brush).horizontal_alignment(HorizontalAlignment::Center))
+                .width(avatar_size)
+                .height(avatar_size)
+                .with_key(format!("casilla:{}", props.is_checked))
+                .into()
+        } else {
+            sender_avatar(&sender_name, props.photo.clone(), avatar_size).with_key("avatar")
+        };
         let attachment: Element = hstack(marks).spacing(6.0).grid_column(1).into();
         let delete_id = message.id.clone();
         let delete_account = props.account_id.clone();
@@ -1350,7 +1477,7 @@ impl Component<MailRowProps> for MailRow {
         let preview: Element = if props.compact || message.preview.trim().is_empty() {
             Element::Empty
         } else {
-            line(one_line(&message.preview, 58)).font_size(12.0).foreground(ThemeRef::SecondaryText).into()
+            line(layout::clip(&message.preview, room, 12.3)).font_size(12.0).foreground(ThemeRef::SecondaryText).into()
         };
         let place: Element = match &props.place {
             Some(place) => hstack((glyph("\u{E8B7}", 11.0).foreground(ThemeRef::SecondaryText), line(place.clone()).font_size(11.5).foreground(ThemeRef::SecondaryText)))
@@ -1358,14 +1485,15 @@ impl Component<MailRowProps> for MailRow {
                 .into(),
             None => Element::Empty,
         };
-        let bar = border(Element::Empty).background(if message.unread {
+        // Con clave: los fondos del tema no se repintan al pasar de no leido a leido.
+        let bar = border(Element::Empty).corner_radius(2.0).margin(Thickness::xy(0.0, 4.0)).background(if message.unread {
             BrushBinding::from(ThemeRef::Accent)
         } else {
             BrushBinding::from(Color::transparent())
         });
         let row = border(
             grid((
-                bar,
+                grid((bar.with_key(format!("raya:{}", message.unread)),)),
                 vstack((
                     grid((sender, attachment, quick_delete))
                         .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Pixel(28.0)])
@@ -1381,10 +1509,15 @@ impl Component<MailRowProps> for MailRow {
                 } else {
                     Thickness { left: 10.0, top: 5.0, right: 10.0, bottom: 7.0 }
                 })
-                .grid_column(1),
+                .grid_column(2),
+                grid((portrait,))
+                    .vertical_alignment(VerticalAlignment::Top)
+                    .margin(Thickness { left: 8.0, top: if props.compact { 8.0 } else { 9.0 }, right: 0.0, bottom: 0.0 })
+                    .grid_column(1),
             ))
-            .columns([GridLength::Pixel(4.0), GridLength::Star(1.0)]),
+            .columns([GridLength::Pixel(4.0), GridLength::Auto, GridLength::Star(1.0)]),
         )
+        .corner_radius(6.0)
         .background(background)
         .border_thickness(Thickness::uniform(2.0))
         .border_brush(if highlighted { props.color } else { Color::transparent() })
@@ -1600,10 +1733,11 @@ fn reading_pane(state: &AppState) -> Element {
         vstack((
             grid((commands, hstack((ai_views::analyze_tool(state), ai_views::reply_tool(state), reactions)).spacing(4.0).grid_column(1)))
                 .columns([GridLength::Star(1.0), GridLength::Auto]),
-            hstack((
+            // En rejilla: una fila horizontal no limita el ancho y el asunto largo se cortaba.
+            grid((
                 person_hover_target(
                     &message.sender,
-                    person_avatar(
+                    sender_avatar(
                         &sender_display_name(&message.sender),
                         state.photo_for(crate::model::recipient_address(&message.sender)),
                         42.0,
@@ -1628,9 +1762,11 @@ fn reading_pane(state: &AppState) -> Element {
                         .font_size(12.0)
                         .foreground(ThemeRef::TertiaryText),
                 ))
-                .spacing(3.0),
+                .spacing(3.0)
+                .grid_column(1),
             ))
-            .spacing(12.0),
+            .columns([GridLength::Auto, GridLength::Star(1.0)])
+            .column_spacing(12.0),
             divider(),
             thread_bar(state),
             smart_views::reader_line(state),
@@ -1896,6 +2032,47 @@ fn person_hover_target(person: &str, content: Element) -> Element {
 }
 
 /// Foto de la persona sobre sus iniciales: si la imagen no carga, se ven las iniciales.
+/// Colores de los avatares con iniciales: medios, para que las letras blancas se lean en los dos temas.
+const AVATAR_COLORS: [(u8, u8, u8); 10] = [
+    (0x0F, 0x6C, 0xBD),
+    (0x2E, 0x7D, 0x4F),
+    (0x03, 0x83, 0x87),
+    (0x76, 0x54, 0xB0),
+    (0xB0, 0x36, 0x8E),
+    (0xB8, 0x3A, 0x3A),
+    (0xB8, 0x55, 0x1C),
+    (0x8A, 0x6A, 0x12),
+    (0x7A, 0x52, 0x38),
+    (0x4F, 0x63, 0x77),
+];
+
+/// El mismo remitente sale siempre del mismo color.
+fn avatar_color(name: &str) -> Color {
+    let hash = name.trim().to_lowercase().bytes().fold(5381_u32, |hash, byte| hash.wrapping_mul(33) ^ u32::from(byte));
+    let (r, g, b) = AVATAR_COLORS[hash as usize % AVATAR_COLORS.len()];
+    Color::rgb(r, g, b)
+}
+
+/// Foto del remitente o, si no hay, sus iniciales sobre su color.
+fn sender_avatar(name: &str, photo: Option<String>, size: f64) -> Element {
+    if photo.is_some() {
+        return person_avatar(name, photo, size);
+    }
+    border(
+        text_block(initials_from_text(name))
+            .font_size(size * 0.38)
+            .semibold()
+            .foreground(Color::rgb(0xFF, 0xFF, 0xFF))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center),
+    )
+    .width(size)
+    .height(size)
+    .corner_radius(size / 2.0)
+    .background(avatar_color(name))
+    .into()
+}
+
 fn person_avatar(name: &str, photo: Option<String>, size: f64) -> Element {
     let initials: Element = PersonPicture::new()
         .initials(initials_from_text(name))
@@ -2520,19 +2697,22 @@ fn tab_header(label: &str, active: bool, on_tap: impl Fn() + 'static) -> Element
 }
 
 /// Banda de herramientas de una cinta: tarjeta redondeada que se desplaza si la ventana es estrecha.
-fn ribbon_band(mut tools: Vec<Element>) -> Border {
-    // Marca invisible: engancha la rueda del raton a la banda (ver `native::wheel_to_horizontal`).
-    tools.push(Element::Custom(CustomElementHandle::new(WheelScroll)));
-    border(
-        scroll_viewer(hstack(tools).spacing(2.0).padding(Thickness::xy(6.0, 4.0)))
-            // Sin barra visible: con la ventana estrecha se sigue desplazando con la rueda o el dedo.
-            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Hidden)
-            .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled),
-    )
+fn ribbon_band(tools: Vec<Element>) -> Border {
+    border(ribbon_scroller(tools))
     .corner_radius(8.0)
     .background(ThemeRef::CardBackground)
     .border_brush(ThemeRef::CardStroke)
     .border_thickness(Thickness::uniform(1.0))
+}
+
+/// Fila de herramientas sin marco. Si no cabe, se desplaza con la rueda o el dedo.
+fn ribbon_scroller(mut tools: Vec<Element>) -> ScrollViewer {
+    // Marca invisible: engancha la rueda del raton a la banda (ver `native::wheel_to_horizontal`).
+    // Va la primera para que no cambie de sitio cuando cambia el numero de botones.
+    tools.insert(0, Element::Custom(CustomElementHandle::new(WheelScroll)));
+    scroll_viewer(hstack(tools).spacing(2.0).padding(Thickness::xy(4.0, 4.0)))
+        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Hidden)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
 }
 
 /// Boton pequeno del ribbon. Su icono basta si lleva descripcion emergente.
@@ -3016,7 +3196,8 @@ fn compose_validation(draft: &Draft) -> Element {
 
 // ---------- Cuentas ----------
 
-fn accounts_view(state: &AppState) -> Element {
+/// Seccion Cuentas de Configuración.
+fn accounts_settings(state: &AppState) -> Element {
     let form = &state.form;
     let body: Element = if state.web_login.is_some() {
         web_login_panel(state)
@@ -3043,25 +3224,18 @@ fn accounts_view(state: &AppState) -> Element {
         .spacing(14.0)
         .into()
     };
-    // El dialogo no ocupa sitio visible y Reactor no sabe sustituirlo por otro control: se aisla en
-    // su propia rejilla, y el borde evita que se compare con la raiz de otra pantalla.
-    border(grid((
-        ContentDialog::new("¿Eliminar esta cuenta?")
-            .content("Se borrarán de este equipo sus credenciales y su caché. El correo del servidor no se toca.")
-            .primary_button_text("Eliminar")
-            .close_button_text("Cancelar")
-            .is_open(form.confirm_delete)
-            .on_closed(|result: ContentDialogResult| {
-                store::close_delete_account_dialog(matches!(result, ContentDialogResult::Primary))
-            }),
-        scroll_viewer(
-            vstack((title("Cuentas"), body, notice_bar(&form.status)))
-                .spacing(14.0)
-                .padding(Thickness::uniform(24.0))
-                .max_width(760.0),
-        ),
-    )))
-    .into()
+    vstack((body, notice_bar(&form.status))).spacing(14.0).into()
+}
+
+fn delete_account_dialog(state: &AppState) -> ContentDialog {
+    ContentDialog::new("¿Eliminar esta cuenta?")
+        .content("Se borrarán de este equipo sus credenciales y su caché. El correo del servidor no se toca.")
+        .primary_button_text("Eliminar")
+        .close_button_text("Cancelar")
+        .is_open(state.form.confirm_delete)
+        .on_closed(|result: ContentDialogResult| {
+            store::close_delete_account_dialog(matches!(result, ContentDialogResult::Primary))
+        })
 }
 
 /// Icono de la fuente del sistema, a cualquier tamano y dentro de cualquier fila.
@@ -3670,7 +3844,8 @@ mod tests {
         shared.form.account.shared_mailbox = true;
         shared.form.account.email = "info@example.com".to_string();
         shared.form.is_new = true;
-        shared.page = AppPage::Accounts;
+        shared.page = AppPage::Settings;
+        shared.settings_section = store::SettingsSection::Accounts;
         chrome_states.push(shared);
         let mut google = state_with_mail();
         google.form.account.provider = AccountProvider::Gmail;
@@ -3741,16 +3916,42 @@ mod tests {
         views.push(in_list);
 
         let fixed = [&empty, &with_body, &reading, &composing, &view_tab, &dialogs, &login, &loaded, &plain, &plain_composing, &signature_source, &picking, &google, &organized, &synced, &no_consent, &failed];
-        for state in fixed.into_iter().chain(ribbon_tabs.iter()).chain(chrome_states.iter()).chain(views.iter()) {
-            let _ = mail_view(state);
-            let _ = chrome::search_layer(state);
-            let _ = calendar_view(state);
-            let _ = accounts_view(state);
-            let _ = signatures_view(state);
-            let _ = settings_view(state);
-            let _ = tasks_view(state);
-            let _ = contacts_view(state);
+        let states: Vec<&AppState> =
+            fixed.into_iter().chain(ribbon_tabs.iter()).chain(chrome_states.iter()).chain(views.iter()).collect();
+        // Una ventana de cada tamano: ancha, media y estrecha.
+        for width in [1600.0, 1000.0, 600.0] {
+            layout::set_window(width, 1.0);
+            for state in &states {
+                let _ = mail_view(state);
+                let _ = chrome::search_box(state);
+                let _ = chrome::title_tools(state);
+                let _ = chrome::search_layer(state);
+                let _ = calendar_view(state);
+                let _ = signatures_view(state);
+                let _ = settings_view(state);
+                let _ = tasks_view(state);
+                let _ = contacts_view(state);
+            }
+            let mut settings = state_with_mail();
+            for section in store::SettingsSection::ALL {
+                settings.settings_section = section;
+                let _ = settings_view(&settings);
+            }
+            settings.folders_open = true;
+            settings.settings.ribbon_tabs_only = true;
+            settings.settings.background = String::new();
+            let _ = mail_view(&settings);
         }
+    }
+
+    #[test]
+    fn settings_search_ignores_accents_and_finds_inner_options() {
+        use store::SettingsSection;
+        assert!(SettingsSection::Notifications.matches("sonido"));
+        assert!(SettingsSection::Accounts.matches("CONTRASEÑA"));
+        assert!(SettingsSection::Appearance.matches("imágen fondo"));
+        assert!(!SettingsSection::Rules.matches("sonido"));
+        assert!(SettingsSection::ALL.into_iter().all(|section| section.matches("")));
     }
 }
 
@@ -3851,6 +4052,7 @@ fn signatures_view(state: &AppState) -> Element {
                 ))
                 .spacing(10.0),
             ),
+            // En dos filas: en una sola no caben con la ventana estrecha.
             hstack((
                 button("Guardar firma")
                     .icon(Symbol::Save)
@@ -3859,6 +4061,9 @@ fn signatures_view(state: &AppState) -> Element {
                 button("Nueva")
                     .icon(Symbol::Add)
                     .on_click(store::new_signature),
+            ))
+            .spacing(8.0),
+            hstack((
                 button("Usar por defecto")
                     .icon(Symbol::Accept)
                     .enabled(exists && current != default_name)
@@ -4368,11 +4573,99 @@ fn build_label() -> String {
     format!("Pulse Mail {}.0 ({})", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH)
 }
 
+/// Ancho del indice de Configuración.
+fn settings_index_width() -> f64 {
+    if layout::size() == layout::Size::Narrow { 60.0 } else { 260.0 }
+}
+
+/// Ajuste con icono, explicacion y su control a la derecha, como en la Configuración de Windows.
+fn setting_card(icon: &str, name: &str, detail: &str, control: impl Into<Element>) -> Element {
+    card(
+        grid((
+            glyph(icon, 18.0).foreground(ThemeRef::AccentText),
+            vstack((
+                text_block(name).semibold(),
+                text_block(detail).font_size(12.0).foreground(ThemeRef::SecondaryText).wrap(),
+            ))
+            .spacing(2.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(1),
+            border(control).vertical_alignment(VerticalAlignment::Center).grid_column(2),
+        ))
+        .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+        .column_spacing(14.0),
+    )
+    .into()
+}
+
+/// Fondo de la ventana y cuanto se ve.
+fn background_card(state: &AppState) -> Element {
+    let current = &state.settings.background;
+    let tile = |content: Element, name: &str, selected: bool, on_tap: Box<dyn Fn()>| -> Element {
+        vstack((
+            border(border(content).corner_radius(5.0).width(104.0).height(65.0).background(ThemeRef::ControlFillSecondary))
+                .padding(Thickness::uniform(2.0))
+                .corner_radius(8.0)
+                .border_thickness(Thickness::uniform(2.0))
+                .border_brush(if selected { selection_color(state) } else { Color::transparent() })
+                .background(Color::transparent())
+                .tooltip(name)
+                .on_tapped(move || on_tap()),
+            text_block(name).font_size(12.0).horizontal_alignment(HorizontalAlignment::Center),
+        ))
+        .spacing(2.0)
+        .into()
+    };
+    let symbol = |code: &str| -> Element { glyph(code, 20.0).horizontal_alignment(HorizontalAlignment::Center).into() };
+    let mut tiles = vec![tile(symbol("\u{E711}"), "Sin imagen", current.is_empty(), Box::new(|| store::set_background("")))];
+    for preset in &backdrop::PRESETS {
+        tiles.push(tile(
+            backdrop::thumbnail(preset),
+            preset.name,
+            current == preset.id,
+            Box::new(|| store::set_background(preset.id)),
+        ));
+    }
+    let own = backdrop::own_thumbnail(current);
+    let is_own = own.is_some();
+    tiles.push(tile(own.unwrap_or_else(|| symbol(icons::PICTURES)), "Tu imagen…", is_own, Box::new(store::pick_background)));
+    // Reactor no tiene un panel que reparta en varias lineas: se cortan segun el ancho.
+    let room = (layout::width() - layout::RAIL - settings_index_width() - 90.0).min(690.0);
+    let per_row = ((room / 120.0) as usize).clamp(2, 5);
+    let mut rows: Vec<Element> = Vec::new();
+    while !tiles.is_empty() {
+        let rest = tiles.split_off(per_row.min(tiles.len()));
+        rows.push(hstack(std::mem::replace(&mut tiles, rest)).spacing(8.0).into());
+    }
+    let strength: Element = if current.is_empty() {
+        Element::Empty
+    } else {
+        vstack((
+            Slider::new(f64::from(state.settings.background_strength))
+                .range(5.0, 100.0)
+                .step(5.0)
+                .header("Visibilidad del fondo")
+                .on_value_changed(store::set_background_strength),
+            ToggleSwitch::new(state.settings.background_through_cards)
+                .header("Dejar ver el fondo a través de la lista, el resumen y las carpetas")
+                .on_toggled(store::set_background_through_cards),
+        ))
+        .spacing(8.0)
+        .into()
+    };
+    // Con clave por fondo: cada miniatura se carga al montarse.
+    let tiles = grid((vstack(rows).spacing(8.0).with_key(format!("fondos:{current}:{per_row}")),));
+    card(vstack((text_block("Fondo").semibold(), tiles, border(strength))).spacing(10.0)).into()
+}
+
 fn settings_view(state: &AppState) -> Element {
     use store::SettingsSection;
     let section = state.settings_section;
+    // Sin sitio, el indice se queda en sus iconos.
+    let narrow = layout::size() == layout::Size::Narrow;
     let nav: Vec<Element> = SettingsSection::ALL
         .into_iter()
+        .filter(|item| narrow || item.matches(&state.settings_query))
         .map(|item| {
             let selected = item == section;
             let item_border = border(
@@ -4384,7 +4677,7 @@ fn settings_view(state: &AppState) -> Element {
                         .corner_radius(2.0)
                         .background(if selected { selection_color(state) } else { Color::transparent() })
                         .vertical_alignment(VerticalAlignment::Center),
-                    hstack((glyph(item.glyph(), 16.0), text_block(item.label())))
+                    hstack((glyph(item.glyph(), 16.0), text_block(if narrow { "" } else { item.label() })))
                         .spacing(12.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .grid_column(1),
@@ -4402,51 +4695,39 @@ fn settings_view(state: &AppState) -> Element {
             item_border
             .tooltip(item.label())
             .on_tapped(move || store::set_settings_section(item))
-            // Los fondos del tema no se repintan solos: otra clave al cambiar de seleccion.
-            .with_key(format!("ajustes-seccion:{}:{selected}", item.label()))
             .into()
         })
         .collect();
+    // Los fondos del tema no se repintan solos: el indice se monta de nuevo al cambiar de seccion. La
+    // clave va en el conjunto: con una por fila, Reactor las descolocaba al cambiar dos a la vez.
+    let empty_index = nav.is_empty();
+    let nav_key = format!("indice:{}:{}", section.label(), nav.len());
     let content: Vec<Element> = match section {
+        SettingsSection::Accounts => vec![accounts_settings(state)],
         SettingsSection::General => vec![
-            ToggleSwitch::new(state.settings.background_sync)
-                .header("Buscar correo nuevo cada 5 minutos")
-                .on_toggled(store::set_background_sync)
-                .into(),
-            ToggleSwitch::new(state.settings.html_view)
-                .header("Mostrar y redactar correos en HTML (usa más memoria)")
-                .on_toggled(store::set_html_view)
-                .into(),
-            ToggleSwitch::new(state.settings.spellcheck)
-                .header("Revisar la ortografía al redactar (usa los idiomas instalados en Windows)")
-                .on_toggled(store::set_spellcheck)
-                .into(),
-            card(
-                vstack((
-                    text_block("Avisos").semibold(),
-                    ToggleSwitch::new(state.settings.notify_mail)
-                        .header("Avisar cuando llegue correo nuevo a la bandeja de entrada")
-                        .on_toggled(store::set_notify_mail),
-                    ToggleSwitch::new(state.settings.notify_reminders)
-                        .header("Recordar las citas 15 minutos antes y las tareas que vencen hoy")
-                        .on_toggled(store::set_notify_reminders),
-                    ToggleSwitch::new(state.settings.taskbar_badge)
-                        .header("Mostrar el número de correos sin leer en el icono de la barra de tareas")
-                        .on_toggled(store::set_taskbar_badge),
-                    text_block("Los avisos se pueden silenciar también desde Configuración de Windows > Sistema > Notificaciones.")
-                        .font_size(12.0)
-                        .foreground(ThemeRef::SecondaryText)
-                        .wrap(),
-                ))
-                .spacing(8.0),
-            )
-            .into(),
-            selection_color_card(state),
+            setting_card(
+                icons::SYNC,
+                "Sincronización automática",
+                "Busca correo nuevo cada 5 minutos.",
+                ToggleSwitch::new(state.settings.background_sync).on_toggled(store::set_background_sync),
+            ),
+            setting_card(
+                icons::CODE,
+                "Correo en HTML",
+                "Muestra y redacta con formato. Usa más memoria.",
+                ToggleSwitch::new(state.settings.html_view).on_toggled(store::set_html_view),
+            ),
+            setting_card(
+                "\u{F87B}",
+                "Ortografía",
+                "Revisa lo que escribes con los idiomas instalados en Windows.",
+                ToggleSwitch::new(state.settings.spellcheck).on_toggled(store::set_spellcheck),
+            ),
             swipe_card(state),
             card(
                 vstack((
                     text_block("Atajos de teclado").semibold(),
-                    text_block("Supr: eliminar  |  Insert: marcar para seguimiento  |  Ctrl+N: nuevo correo  |  Ctrl+R: responder  |  Ctrl+Mayús+R: responder a todos  |  Ctrl+F: reenviar  |  Ctrl+Q: marcar como leído  |  Ctrl+U: marcar como no leído  |  F5: actualizar  |  Ctrl+Intro: enviar")
+                    text_block("Flechas arriba y abajo: correo anterior y siguiente (también Ctrl+, y Ctrl+.)  |  Supr: eliminar  |  Insert: marcar para seguimiento  |  Ctrl+N: nuevo correo  |  Ctrl+R: responder  |  Ctrl+Mayús+R: responder a todos  |  Ctrl+F: reenviar  |  Ctrl+Q: marcar como leído  |  Ctrl+U: marcar como no leído  |  F5: actualizar  |  Ctrl+Intro: enviar")
                         .foreground(ThemeRef::SecondaryText)
                         .wrap(),
                 ))
@@ -4454,13 +4735,69 @@ fn settings_view(state: &AppState) -> Element {
             )
             .into(),
         ],
-        SettingsSection::Sending => vec![
-            undo_send_picker(state),
-            auto_reply_card(state),
-            text_block("Las firmas y las plantillas están en su propia página (el lápiz de la barra lateral).")
+        SettingsSection::Appearance => vec![
+            background_card(state),
+            selection_color_card(state),
+            setting_card(
+                "\u{E70D}",
+                "Solo las pestañas de la cinta",
+                "Los botones salen al pulsar una pestaña, como en Office.",
+                ToggleSwitch::new(state.settings.ribbon_tabs_only).on_toggled(store::set_ribbon_tabs_only),
+            ),
+            setting_card(
+                icons::FOLDERS_PANE,
+                "Carpetas y cuentas",
+                "A la izquierda de la lista, con la ventana ancha.",
+                ToggleSwitch::new(!state.settings.hide_folder_pane).on_toggled(store::show_folder_pane),
+            ),
+            setting_card(
+                icons::DENSITY,
+                "Lista compacta",
+                "Sin la vista previa del texto de cada correo.",
+                ToggleSwitch::new(state.settings.compact_list).on_toggled(store::set_compact_list),
+            ),
+            setting_card(
+                icons::CALENDAR,
+                "Mi día",
+                "Agenda y tareas a la derecha del correo, con la ventana ancha.",
+                ToggleSwitch::new(state.settings.show_my_day).on_toggled(store::set_my_day),
+            ),
+        ],
+        SettingsSection::Notifications => vec![
+            setting_card(
+                "\u{E715}",
+                "Correo nuevo",
+                "Avisa cuando llega correo a la bandeja de entrada.",
+                ToggleSwitch::new(state.settings.notify_mail).on_toggled(store::set_notify_mail),
+            ),
+            setting_card(
+                icons::CALENDAR,
+                "Citas y tareas",
+                "Recuerda las citas 15 minutos antes y las tareas que vencen hoy.",
+                ToggleSwitch::new(state.settings.notify_reminders).on_toggled(store::set_notify_reminders),
+            ),
+            setting_card(
+                "\u{E767}",
+                "Sonido",
+                "Los avisos suenan al aparecer.",
+                ToggleSwitch::new(state.settings.notify_sound).on_toggled(store::set_notify_sound),
+            ),
+            setting_card(
+                "\u{E71D}",
+                "Número en la barra de tareas",
+                "Muestra los correos sin leer sobre el icono de la app.",
+                ToggleSwitch::new(state.settings.taskbar_badge).on_toggled(store::set_taskbar_badge),
+            ),
+            text_block("Los avisos se pueden silenciar también desde Configuración de Windows > Sistema > Notificaciones.")
+                .font_size(12.0)
                 .foreground(ThemeRef::SecondaryText)
                 .wrap()
                 .into(),
+        ],
+        SettingsSection::Sending => vec![
+            undo_send_picker(state),
+            auto_reply_card(state),
+            button("Abrir firmas y plantillas").icon(Symbol::Edit).on_click(|| store::set_page(AppPage::Signatures)).into(),
         ],
         SettingsSection::Rules => vec![rules_card(state)],
         SettingsSection::SmartInbox => vec![smart_views::settings_card(state)],
@@ -4495,19 +4832,35 @@ fn settings_view(state: &AppState) -> Element {
             .into(),
             card(
                 vstack((
-                    text_block("Datos y versión").semibold(),
+                    text_block("Datos").semibold(),
                     text_block(format!("Ajustes en {}", storage::settings_path().display()))
                         .foreground(ThemeRef::SecondaryText)
                         .wrap()
                         .selectable(),
-                    text_block(format!("Arranque: {} ms", perf::first_render_ms()))
-                        .foreground(ThemeRef::SecondaryText),
-                    text_block(build_label()).foreground(ThemeRef::SecondaryText).selectable(),
                     button("Exportar configuración").on_click(store::export_settings),
                 ))
                 .spacing(6.0),
             )
             .into(),
+        ],
+        SettingsSection::About => vec![
+            card(
+                grid((
+                    backdrop::logo(52.0),
+                    vstack((
+                        text_block("Pulse Mail").font_size(18.0).semibold(),
+                        text_block(build_label()).foreground(ThemeRef::SecondaryText).selectable(),
+                        text_block(format!("Arranque: {} ms", perf::first_render_ms())).foreground(ThemeRef::SecondaryText),
+                    ))
+                    .spacing(2.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1),
+                ))
+                .columns([GridLength::Auto, GridLength::Star(1.0)])
+                .column_spacing(16.0),
+            )
+            .into(),
+            chrome::news_card(),
         ],
     };
     let mut page: Vec<Element> = vec![
@@ -4515,21 +4868,47 @@ fn settings_view(state: &AppState) -> Element {
         notice_bar(&state.settings_notice),
     ];
     page.extend(content);
-    grid((
-        vstack((title("Configuración"), vstack(nav).spacing(2.0)))
-            .spacing(12.0)
-            .padding(Thickness { left: 16.0, top: 24.0, right: 8.0, bottom: 24.0 }),
-        // Clave por seccion: al cambiar, el desplazamiento vuelve arriba.
-        scroll_viewer(
-            vstack(page)
-                .spacing(14.0)
-                .padding(Thickness { left: 16.0, top: 72.0, right: 24.0, bottom: 24.0 })
-                .max_width(760.0)
-                .horizontal_alignment(HorizontalAlignment::Left),
-        )
-        .grid_column(1)
-        .with_key(format!("ajustes:{}", section.label())),
-    ))
-    .columns([GridLength::Pixel(240.0), GridLength::Star(1.0)])
+    let nothing: Element = if empty_index {
+        text_block("Nada coincide.").foreground(ThemeRef::SecondaryText).margin(Thickness::xy(12.0, 0.0)).into()
+    } else {
+        Element::Empty
+    };
+    let heading: Element = if narrow {
+        Element::Empty
+    } else {
+        vstack((
+            title("Configuración"),
+            auto_suggest_box(state.settings_query.clone())
+                .placeholder_text("Buscar en Configuración")
+                .on_text_changed(store::search_settings),
+        ))
+        .spacing(12.0)
+        .into()
+    };
+    let nav_padding = if narrow {
+        Thickness { left: 8.0, top: 24.0, right: 4.0, bottom: 24.0 }
+    } else {
+        Thickness { left: 16.0, top: 24.0, right: 8.0, bottom: 24.0 }
+    };
+    // El dialogo va en su propia rejilla: no ocupa sitio y Reactor no sabe sustituirlo por otro
+    // control. El borde evita que se compare con la raiz de otra pantalla.
+    border(grid((
+        delete_account_dialog(state),
+        grid((
+            vstack((border(heading), grid((vstack(nav).spacing(2.0).with_key(nav_key),)), border(nothing))).spacing(12.0).padding(nav_padding),
+            // Clave por seccion: al cambiar, el desplazamiento vuelve arriba.
+            scroll_viewer(
+                vstack(page)
+                    .spacing(14.0)
+                    .padding(Thickness { left: 16.0, top: 28.0, right: 24.0, bottom: 24.0 })
+                    // Ancho fijo: si no, cada seccion tomaba el de su texto mas largo.
+                    .width((layout::width() - layout::RAIL - settings_index_width() - 12.0).min(760.0))
+                    .horizontal_alignment(HorizontalAlignment::Left),
+            )
+            .grid_column(1)
+            .with_key(format!("ajustes:{}", section.label())),
+        ))
+        .columns([GridLength::Pixel(settings_index_width()), GridLength::Star(1.0)]),
+    )))
     .into()
 }

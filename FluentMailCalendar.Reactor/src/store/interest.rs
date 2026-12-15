@@ -101,7 +101,8 @@ fn apply_feedback(state: &mut AppState, account: &str, id: &str, feedback: Feedb
         && state.selected_account_id == account
         && state.selected_message_id.as_deref() == Some(id))
     .then(|| {
-        visible_rows(state)
+        state
+            .visible_rows()
             .iter()
             .position(|(a, message)| a == account && message == id)
     })
@@ -111,7 +112,7 @@ fn apply_feedback(state: &mut AppState, account: &str, id: &str, feedback: Feedb
     let Some(position) = position else {
         return false;
     };
-    let rows = visible_rows(state);
+    let rows = state.visible_rows();
     if rows
         .iter()
         .any(|(a, message)| a == account && message == id)
@@ -129,23 +130,6 @@ fn apply_feedback(state: &mut AppState, account: &str, id: &str, feedback: Feedb
         state.selected_message_id = None;
     }
     true
-}
-
-fn visible_rows(state: &AppState) -> Vec<(String, String)> {
-    if state.unified_inbox {
-        return state
-            .unified_page()
-            .0
-            .into_iter()
-            .map(|(account, message)| (account.to_string(), message.id.clone()))
-            .collect();
-    }
-    state
-        .current_page()
-        .messages
-        .into_iter()
-        .map(|message| (state.selected_account_id.clone(), message.id))
-        .collect()
 }
 
 pub(super) fn evaluate(account_id: &str, inbox: &[MailMessage]) -> Result<(), String> {

@@ -224,14 +224,17 @@ pub fn snooze(ids: Vec<String>, label: &str) {
             .filter(|message| ids.contains(&message.id))
             .map(|message| Snoozed { account_id: account_id.clone(), message_id: message.id.clone(), subject: message.subject.clone(), until })
             .collect();
+        // Antes de ocultarlos: despues ya no estan en la lista.
+        let next = state.next_row_after(&ids);
         state.later.snoozed.retain(|item| !(item.account_id == account_id && ids.contains(&item.message_id)));
         let count = picked.len();
         state.later.snoozed.extend(picked);
         if state.selected_message_id.as_ref().is_some_and(|id| ids.contains(id)) {
-            state.selected_message_id = None;
+            state.open_after_removal(next);
         }
         count
     });
+    super::load_selected_body();
     if count > 0 {
         let what = if count == 1 { "El correo volverá".to_string() } else { format!("Los {count} correos volverán") };
         set_notice(Severity::Success, format!("{what} {}. Están en Filtro › Pospuestos.", when_label(until, local_now())));

@@ -9,7 +9,6 @@ pub enum AppPage {
     Calendar,
     Contacts,
     Tasks,
-    Accounts,
     Signatures,
     Settings,
 }
@@ -21,7 +20,6 @@ impl AppPage {
             Self::Calendar => "calendar",
             Self::Contacts => "contacts",
             Self::Tasks => "tasks",
-            Self::Accounts => "accounts",
             Self::Signatures => "signatures",
             Self::Settings => "settings",
         }
@@ -32,7 +30,6 @@ impl AppPage {
             "calendar" => Self::Calendar,
             "contacts" => Self::Contacts,
             "tasks" => Self::Tasks,
-            "accounts" => Self::Accounts,
             "signatures" => Self::Signatures,
             "settings" => Self::Settings,
             _ => Self::Mail,
@@ -639,6 +636,8 @@ pub struct UserSettings {
     pub notify_reminders: bool,
     /// Numero de no leidos sobre el icono de la barra de tareas.
     pub taskbar_badge: bool,
+    /// Los avisos de Windows suenan.
+    pub notify_sound: bool,
     /// Ultimas busquedas, la mas reciente primero.
     pub recent_searches: Vec<String>,
     /// "Organizar por": `date`, `sender` o `subject`.
@@ -647,6 +646,14 @@ pub struct UserSettings {
     /// Filas de una sola linea, sin la vista previa.
     pub compact_list: bool,
     pub hide_folder_pane: bool,
+    /// La cinta enseña solo sus pestanas hasta pulsar una, como en Office.
+    pub ribbon_tabs_only: bool,
+    /// Imagen de fondo: una de `backdrop::PRESETS`, `propia:archivo` o vacio.
+    pub background: String,
+    /// Cuanto se ve el fondo, de 5 a 100.
+    pub background_strength: u32,
+    /// Las tarjetas (lista, resumen, carpetas) dejan ver el fondo.
+    pub background_through_cards: bool,
     /// Panel "Mi dia" junto al lector, con la agenda del dia.
     pub show_my_day: bool,
     /// Cuenta elegida en la barra de cuentas; vacio muestra todas.
@@ -694,11 +701,16 @@ impl Default for UserSettings {
             notify_mail: true,
             notify_reminders: true,
             taskbar_badge: true,
+            notify_sound: true,
             recent_searches: Vec::new(),
             sort_by: "date".to_string(),
             sort_reverse: false,
             compact_list: false,
             hide_folder_pane: false,
+            ribbon_tabs_only: false,
+            background: "pulse".to_string(),
+            background_strength: 35,
+            background_through_cards: true,
             show_my_day: false,
             focused_account: String::new(),
             ai: crate::intelligence::AiSettings::default(),

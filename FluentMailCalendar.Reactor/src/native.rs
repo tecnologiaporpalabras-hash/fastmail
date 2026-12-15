@@ -155,6 +155,7 @@ const COMPLETE_SLOT: usize = 6;
 const PARENT_SLOT: usize = 6 + 48;
 const GET_MANIPULATION_MODE_SLOT: usize = 6 + 36;
 const SET_MANIPULATION_MODE_SLOT: usize = 6 + 37;
+const START_BRING_INTO_VIEW_SLOT: usize = 6 + 217;
 const ISCROLL_VIEWER: GUID = GUID::from_u128(0x1dc28c2e_996c_5394_89c3_4dc656b4ad46);
 const SCROLL_VERTICAL_OFFSET_SLOT: usize = 45;
 const SCROLLABLE_HEIGHT_SLOT: usize = 47;
@@ -508,6 +509,18 @@ pub fn menu_anchor(message: Option<(&str, &str)>) -> Option<IInspectable> {
         }
     })?;
     MENU_ANCHORS.with(|anchors| anchors.borrow().get(&id).cloned())
+}
+
+/// Desplaza la lista lo justo para que se vea la fila de ese correo (al moverse con el teclado).
+pub fn show_message_row(account_id: &str, message_id: &str) {
+    let Some(ui) = menu_anchor(Some((account_id, message_id))).and_then(|row| query(&row, &IUI_ELEMENT)) else {
+        return;
+    };
+    // SAFETY: firma `StartBringIntoView()` de IUIElement, sin parametros.
+    unsafe {
+        let show: Call = std::mem::transmute(method(&ui, START_BRING_INTO_VIEW_SLOT));
+        let _ = show(ui.as_raw());
+    }
 }
 
 /// Posicion del cursor dentro de la ventana activa, en pixeles fisicos.

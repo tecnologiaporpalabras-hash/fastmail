@@ -292,7 +292,7 @@ pub fn error_hint(account: &MailAccount, error: &str) -> Option<String> {
         return Some("Revisa el Client ID y que la app admita este tipo de cuenta (tenant 'common' para cuentas personales).".to_string());
     }
     if lower.contains("invalid_grant") || lower.contains("aadsts65001") || lower.contains("accessdenied") || lower.contains("access is denied") {
-        return Some("Vuelve a iniciar sesión en Cuentas para conceder los permisos de correo.".to_string());
+        return Some("Vuelve a iniciar sesión en Configuración › Cuentas para conceder los permisos de correo.".to_string());
     }
     None
 }

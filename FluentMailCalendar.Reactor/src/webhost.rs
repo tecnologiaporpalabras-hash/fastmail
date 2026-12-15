@@ -89,12 +89,17 @@ pub fn configure_process() {
     // SAFETY: se llama al principio de `main`, antes de crear ningun otro hilo.
     unsafe {
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", folder);
-        std::env::set_var(
-            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "--renderer-process-limit=1 --disable-extensions --disable-background-networking \
+        let mut arguments = "--renderer-process-limit=1 --disable-extensions --disable-background-networking \
              --disable-component-update --disable-sync --disk-cache-size=1 --no-first-run --disable-gpu \
-             --disable-features=msSmartScreenProtection,Translate,AutofillServerCommunication",
-        );
+             --disable-features=msSmartScreenProtection,Translate,AutofillServerCommunication"
+            .to_string();
+        // Solo al desarrollar: permite mirar por dentro el lector. Una version publicada lo ignora.
+        if cfg!(debug_assertions)
+            && let Ok(extra) = std::env::var("FLUENT_MAIL_WEBVIEW_ARGS")
+        {
+            arguments = format!("{arguments} {extra}");
+        }
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", arguments);
     }
 }
 
