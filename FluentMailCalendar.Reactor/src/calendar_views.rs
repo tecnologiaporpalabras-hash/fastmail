@@ -118,7 +118,7 @@ pub fn calendar_view(state: &AppState) -> Element {
         border(sidebar),
         grid((
             calendar_toolbar(state),
-            border(notice_bar(&state.calendar_notice)).grid_row(1),
+            border(vstack((notice_bar(&state.calendar_notice), access_requests(state))).spacing(8.0)).grid_row(1),
             border(body).with_key(view_key).grid_row(2),
         ))
         .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
@@ -128,6 +128,32 @@ pub fn calendar_view(state: &AppState) -> Element {
     ))
     .columns([GridLength::Pixel(if narrow { 0.0 } else { SIDEBAR_WIDTH }), GridLength::Star(1.0), detail_width])
     .into()
+}
+
+/// Cuentas de Google que iniciaron sesion antes de que Pulse Mail leyera su calendario.
+fn access_requests(state: &AppState) -> Element {
+    let cards: Vec<Element> = state
+        .settings
+        .accounts
+        .iter()
+        .filter(|account| state.cal.needs_access.contains(&account.id))
+        .map(|account| {
+            let id = account.id.clone();
+            crate::card(
+                vstack((
+                    text_block(account.label()).semibold(),
+                    text_block("Pulse Mail ya puede mostrar tu calendario de Google. Vuelve a identificarte para permitirlo; tu correo no se ve afectado.")
+                        .foreground(ThemeRef::SecondaryText)
+                        .wrap(),
+                    button("Permitir acceso").accent().on_click(move || store::request_pim_access(&id)),
+                ))
+                .spacing(8.0),
+            )
+            .with_key(format!("acceso:{}", account.id))
+            .into()
+        })
+        .collect();
+    vstack(cards).spacing(8.0).into()
 }
 
 fn calendar_toolbar(state: &AppState) -> Element {
@@ -264,7 +290,7 @@ fn quick_preview(state: &AppState, entry: &quick_add::QuickEntry) -> Element {
             };
             (text, calendar_info_color(state, calendar))
         }
-        QuickTarget::Local => ("Solo en esta sesión (no hay calendario de Microsoft)".to_string(), LOCAL_PURPLE),
+        QuickTarget::Local => ("Solo en esta sesión (ninguna cuenta tiene calendario)".to_string(), LOCAL_PURPLE),
         QuickTarget::TaskList(target) => (format!("Lista {}", target.label), TASK_GREEN),
         QuickTarget::Nowhere => (
             if entry.kind == EntryKind::Task { "No hay listas de tareas".to_string() } else { "Cargando calendarios…".to_string() },
@@ -715,8 +741,16 @@ fn side_detail(state: &AppState, event: &CalendarEvent) -> Element {
     }
     if event.web_link.starts_with("https://") {
         let url = event.web_link.clone();
+        let host = url.split('/').nth(2).unwrap_or_default().to_ascii_lowercase();
+        let label = if host.ends_with("google.com") {
+            "Abrir en Google Calendar"
+        } else if ["outlook", "office", "live.com", "microsoft"].iter().any(|name| host.contains(name)) {
+            "Abrir en Outlook"
+        } else {
+            "Abrir en la web"
+        };
         parts.push(
-            button("Abrir en Outlook")
+            button(label)
                 .subtle()
                 .icon(Symbol::Go)
                 .on_click(move || {

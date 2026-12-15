@@ -20,6 +20,8 @@ pub struct CalendarUi {
     pub quick_notice: Option<Notice>,
     /// Cuenta que debe volver a iniciar sesion para poder crear eventos.
     pub needs_consent: Option<String>,
+    /// Cuentas cuya sesion es anterior al calendario: hay que volver a iniciarla para leerlo.
+    pub needs_access: Vec<String>,
     /// Nombre del conjunto que se esta guardando; `None` si no se esta guardando.
     pub new_set_name: Option<String>,
 }
@@ -28,7 +30,7 @@ pub struct CalendarUi {
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuickTarget {
     Calendar(CalendarInfo),
-    /// Sin calendario de Microsoft: un evento local de esta sesion.
+    /// Sin ningun calendario sincronizado: un evento local de esta sesion.
     Local,
     TaskList(TaskTarget),
     /// Una tarea sin listas de tareas sincronizadas.
@@ -107,7 +109,9 @@ impl AppState {
             .or_else(|| all_writable.iter().find(|calendar| calendar.is_default));
         match preferred {
             Some(calendar) => QuickTarget::Calendar(calendar.clone()),
-            None if self.settings.accounts.iter().any(connectors::supports_calendar) && self.cal.calendars.is_empty() => {
+            None if self.cal.calendars.is_empty()
+                && self.settings.accounts.iter().any(|account| connectors::supports_calendar(account) && !self.cal.needs_access.contains(&account.id)) =>
+            {
                 // Aun cargando: mejor no crear nada local por error.
                 QuickTarget::Nowhere
             }
@@ -125,9 +129,12 @@ pub fn load_calendar() {
     let accounts = calendar_accounts();
     if accounts.is_empty() {
         mutate(|state| {
+            state.calendar_events.clear();
+            state.cal.calendars.clear();
+            state.cal.needs_access.clear();
             state.calendar_notice = Some(Notice::new(
                 Severity::Info,
-                "El calendario se sincroniza con las cuentas de Microsoft. Las de Google e IMAP aún no traen calendario.",
+                "Ninguna cuenta tiene calendario. Elige de dónde traerlo en Configuración › Cuentas › Calendario y tareas.",
             ));
         });
         return;
@@ -151,6 +158,7 @@ pub fn load_calendar() {
         let mut events = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
+        let mut needs_access: Vec<String> = Vec::new();
         for account in &accounts {
             match connectors::calendar_range(account, first, end) {
                 Ok((found, items)) => {
@@ -159,16 +167,29 @@ pub fn load_calendar() {
                 }
                 Err(error) => {
                     failed.push(account.id.clone());
+                    if error.contains(connectors::oauth::NEEDS_CALENDAR_ACCESS) {
+                        needs_access.push(account.id.clone());
+                        continue;
+                    }
                     errors.push(if accounts.len() > 1 { format!("{}: {error}", account.label()) } else { error });
                 }
             }
         }
-        mutate(|state| {
+        let stale = mutate(|state| {
             // Si mientras tanto se ha ido a otro mes, esta respuesta ya no sirve.
             if state.calendar_range != Some((first, end)) {
-                return;
+                return false;
+            }
+            // Ni si una cuenta se ha quitado, se ha añadido o trae ya su calendario de otro sitio.
+            let current: Vec<&MailAccount> =
+                state.settings.accounts.iter().filter(|account| connectors::supports_calendar(account)).collect();
+            if current.len() != accounts.len()
+                || current.iter().zip(&accounts).any(|(now, asked)| now.id != asked.id || !now.same_services(asked))
+            {
+                return true;
             }
             state.calendar_loading = false;
+            state.cal.needs_access = needs_access;
             if failed.len() == accounts.len() {
                 state.calendar_range = None;
             }
@@ -187,7 +208,11 @@ pub fn load_calendar() {
             if !errors.is_empty() {
                 state.calendar_notice = Some(Notice::new(Severity::Error, errors.join("\n")));
             }
+            false
         });
+        if stale {
+            refresh_calendar();
+        }
     });
 }
 
@@ -396,7 +421,7 @@ pub fn submit_quick_add() {
             state.cal.quick_notice = Some(Notice::new(
                 Severity::Info,
                 if entry.kind == EntryKind::Task {
-                    "No hay listas de tareas sincronizadas: añade una cuenta de Microsoft o de Google."
+                    "Ninguna cuenta tiene listas de tareas. Elige dónde guardarlas en Configuración › Cuentas › Calendario y tareas."
                 } else {
                     "Espera a que se carguen tus calendarios."
                 },

@@ -378,6 +378,25 @@ pub struct MailAccount {
     pub logo: String,
     /// Firma de esta cuenta, por su nombre. Vacio: la predeterminada; [`NO_SIGNATURE`]: ninguna.
     pub signature: String,
+    /// De donde salen las tareas y el calendario: no tiene por que ser quien da el correo.
+    pub tasks_source: ServiceSource,
+    pub calendar_source: ServiceSource,
+    /// Servidor CalDAV de la cuenta. Vacio: el conocido de su proveedor o el de su dominio.
+    pub caldav_url: String,
+    /// Vacio: el usuario del correo.
+    pub caldav_username: String,
+}
+
+/// Quien guarda las tareas o el calendario de una cuenta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceSource {
+    /// El del proveedor del correo, si lo tiene.
+    #[default]
+    Provider,
+    CalDav,
+    /// Solo en este equipo. Solo para tareas.
+    ThisPc,
+    None,
 }
 
 /// Valor de [`MailAccount::signature`] para enviar sin firma desde esa cuenta.
@@ -403,6 +422,10 @@ impl Default for MailAccount {
             color: String::new(),
             logo: String::new(),
             signature: String::new(),
+            tasks_source: ServiceSource::Provider,
+            calendar_source: ServiceSource::Provider,
+            caldav_url: String::new(),
+            caldav_username: String::new(),
         }
     }
 }
@@ -420,6 +443,30 @@ impl MailAccount {
         } else {
             self.username.trim()
         }
+    }
+
+    /// Usuario de CalDAV: el suyo o, si no se ha escrito, el del correo.
+    pub fn caldav_login(&self) -> &str {
+        match self.caldav_username.trim() {
+            "" if self.provider == AccountProvider::ImapSmtp => self.login_name(),
+            "" => self.email.trim(),
+            user => user,
+        }
+    }
+
+    /// Sus tareas y su calendario salen del mismo sitio que en `other`.
+    pub fn same_services(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.tasks_source == other.tasks_source
+            && self.calendar_source == other.calendar_source
+            && self.caldav_url == other.caldav_url
+            && self.caldav_login() == other.caldav_login()
+            && self.imap_host == other.imap_host
+            && self.email == other.email
+    }
+
+    pub fn uses_caldav(&self) -> bool {
+        self.tasks_source == ServiceSource::CalDav || self.calendar_source == ServiceSource::CalDav
     }
 
     pub fn from_address(&self) -> &str {

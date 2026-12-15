@@ -10,6 +10,9 @@ van en hilos propios, de modo que la ventana no se bloquea nunca.
   `mutate`, que incrementa una versión y provoca un nuevo render.
 - `connectors/mod.rs`: fachada comun para todos los tipos de cuenta y secretos de sesión.
 - `connectors/imap.rs`, `smtp.rs`, `graph.rs`: los protocolos.
+- `connectors/caldav.rs`, `ical.rs`: calendario y tareas por CalDAV, y la lectura y escritura de iCalendar.
+- `connectors/events.rs`: zonas horarias y reglas de repetición comunes a Google Calendar y CalDAV.
+- `connectors/local_tasks.rs`: tareas guardadas solo en este equipo (`local-tasks.json`).
 - `presets.rs`: servidores conocidos, por dominio, y pistas para errores habituales.
 - `services.rs`: lógica sin efectos: paginar, fusionar paginas, respuestas, fechas.
 - `planner.rs`: lógica sin efectos del calendario y las tareas: rangos, columnas de eventos solapados, grupos por fecha.
@@ -112,16 +115,29 @@ que no puede borrar para siempre: lo hace Gmail a los 30 días de estar en la pa
   `calendarView` de cada uno, con paginación. El texto de las notas se pide en texto plano con `Prefer`.
 - **Qué da cada conector al calendario:** Graph da calendarios (nombre, color, si se puede editar),
   eventos con asistentes y respuesta, organizador, notas, enlace de reunión en línea, enlace web y serie.
-  Gmail entra sin permiso de Google Calendar y las cuentas IMAP no tienen CalDAV: no hay calendario de Google
-  ni CalDAV. Las tareas con fecha vienen de To Do y Google Tasks, que solo guardan el día.
+  Google Calendar da lo mismo con `calendar.events` y `calendar.calendarlist.readonly`; CalDAV, lo que lleve
+  cada iCalendar. Las tareas con fecha vienen de To Do, Google Tasks, CalDAV o este equipo, y solo se usa el día.
+- **Servicios por cuenta:** `MailAccount::{calendar_source, tasks_source}` dicen quién da el calendario y las tareas,
+  y `connectors::{calendar_backend, tasks_backend}` lo traducen a un conector. `Provider` es el del correo: Graph,
+  Google o, en cuentas con contraseña, el CalDAV conocido de su servidor IMAP (`presets::caldav_server`). Ni Apple
+  ni Google dan sus tareas por CalDAV, así que esas cuentas empiezan sin ellas. Los contactos no se eligen.
+  Al cambiar de servicio se olvida lo cargado, y una respuesta pedida con los ajustes anteriores se descarta.
+- **CalDAV:** se busca `/.well-known/caldav` → usuario → carpeta de calendarios → colecciones; vale también la
+  dirección de un solo calendario. La contraseña solo viaja por HTTPS (HTTP, solo en el propio equipo) y solo a
+  direcciones del mismo dominio registrado: iCloud reparte a cada usuario en un subdominio. Las series se despliegan
+  aquí con `rrule`, porque `expand` no lo admiten todos los servidores. Completar una tarea cambia solo su estado
+  y conserva lo demás, con `If-Match`; una tarea que se repite pasa a su siguiente fecha. Los eventos nuevos van en
+  UTC, salvo los que se repiten, que llevan su `VTIMEZONE`.
 - **Alta rápida (`quick_add.rs`):** recorre las palabras de izquierda a derecha y consume las expresiones de fecha,
   hora, duración, repetición y calendario (`/nombre`); lo que queda tras «en», «at», «in» o «@» es el lugar y el
   resto, el título. Una hora suelta de 1 a 7 sin «am», «pm» ni «de la mañana» se toma por la tarde. Los eventos
   se crean con la zona de Windows (`TimeZoneKeyName`), para que una serie semanal no se mueva con el cambio de hora,
-  y sin asistentes, porque Graph enviaría las invitaciones. Sin cuenta de Microsoft el evento queda solo en la sesión.
+  y sin asistentes, porque Graph enviaría las invitaciones. Sin ningún calendario el evento queda solo en la sesión.
 - **Permiso de escritura:** `Calendars.ReadWrite` está en los permisos de Graph. La renovación prueba primero con él,
   después con los anteriores (`Calendars.Read` con tareas y contactos) y por último solo con el correo, así que una
   sesión antigua no pierde nada; al crear, `oauth::require_calendar_write` pide volver a iniciar sesión.
+  Google hace lo mismo: una sesión anterior al calendario conserva correo, tareas y contactos, y Calendario muestra
+  **Permitir acceso**. El proyecto de Google Cloud debe tener activada la Google Calendar API y esos dos permisos.
 - **Calendarios visibles y conjuntos:** se guardan en `settings.calendar` por clave `cuenta/calendario`. Las casillas
   fijan el valor recibido y no hacen nada si no cambia, porque también avisan cuando la interfaz lo pone por código.
 - **`alias`:** nombre de la cuenta en el panel. `display_name` sigue siendo el remitente.
@@ -173,7 +189,7 @@ en `127.0.0.1`. `FLUENT_MAIL_DATA_DIR` redirige los datos a otra carpeta.
 | Reglas | Clasificación local, preferencias, correcciones y vistas personalizadas | Reglas que muevan, marquen o archiven mensajes |
 | Privacidad | Imágenes remotas bloqueadas por defecto, texto seguro y aviso al abrir enlaces sospechosos | Validación en WebView2 con una colección de mensajes reales |
 | Contactos | Listas y autocompletado con cuentas compatibles | CardDAV, edición local y detección de duplicados |
-| Calendario | Día, semana, mes y año; varios calendarios con color; conjuntos; lista de próximos; detalle con asistentes y videollamada; alta rápida en lenguaje natural que crea eventos y tareas; recordatorios | Editar, mover y borrar eventos, responder invitaciones, Google Calendar, CalDAV, ICS, zonas horarias por evento y viaje |
+| Calendario | Día, semana, mes y año; varios calendarios con color; conjuntos; lista de próximos; detalle con asistentes y videollamada; alta rápida en lenguaje natural que crea eventos y tareas; recordatorios | Editar, mover y borrar eventos, responder invitaciones, importar ICS, zonas horarias por evento y viaje |
 | Windows 11 | Ventanas independientes y atajos | Registro como cliente predeterminado, asociación EML y menú Compartir |
 | Migración | Lectura local y exportación EML, copia JSON de ajustes | Importar EML/MBOX al buzón, restaurar copias y migrar perfiles |
 

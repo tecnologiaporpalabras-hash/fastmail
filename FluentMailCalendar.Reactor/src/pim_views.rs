@@ -60,8 +60,8 @@ pub(crate) fn day_number(day: NaiveDate, size: f64, dimmed: bool) -> Element {
 // ---------- Tareas ----------
 
 pub fn tasks_view(state: &AppState) -> Element {
-    if no_sync_accounts(state) {
-        return empty_state("Tareas", "Las tareas se sincronizan con las cuentas de Microsoft y Google. Añade una en Configuración › Cuentas.")
+    if !state.settings.accounts.iter().any(crate::connectors::supports_tasks) {
+        return empty_state("Tareas", "Ninguna cuenta tiene tareas. Elige en Configuración › Cuentas si quieres guardarlas en un servidor CalDAV o en este equipo.")
             .margin(Thickness::uniform(24.0))
             .into();
     }
@@ -380,7 +380,7 @@ fn contact_name(contact: &ContactCard) -> String {
 }
 
 pub fn contacts_view(state: &AppState) -> Element {
-    if no_sync_accounts(state) {
+    if !state.settings.accounts.iter().any(crate::connectors::supports_contacts) {
         return empty_state("Contactos", "Los contactos se sincronizan con las cuentas de Microsoft y Google. Añade una en Configuración › Cuentas.")
             .margin(Thickness::uniform(24.0))
             .into();

@@ -1,8 +1,12 @@
 //! Fachada comun: la interfaz pide operaciones de correo sin saber que protocolo hay detras.
 
+pub mod caldav;
+pub mod events;
 pub mod gmail;
 pub mod graph;
+pub mod ical;
 pub mod imap;
+pub mod local_tasks;
 pub mod oauth;
 pub mod smtp;
 
@@ -11,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::model::{
     AccountProvider, CalendarEvent, CalendarInfo, ContactCard, Draft, FolderRole, MailAccount, MailFolder, MailMessage, NewEvent, TaskItem, TaskList,
-    MessageBody,
+    MessageBody, ServiceSource,
 };
 use crate::presets;
 use crate::services;
@@ -101,6 +105,29 @@ pub fn password_for(account: &MailAccount) -> Result<String, String> {
     }
 }
 
+pub fn remember_session_caldav_password(account_id: &str, password: &str) {
+    session_secrets().entry(account_id.to_string()).or_default().caldav_password = password.to_string();
+}
+
+/// Contrasena propia de CalDAV, si se ha escrito una.
+pub fn own_caldav_password(account: &MailAccount) -> Result<Option<String>, String> {
+    if let Some(secrets) = session_secrets().get(&account.id)
+        && !secrets.caldav_password.is_empty()
+    {
+        return Ok(Some(secrets.caldav_password.clone()));
+    }
+    Ok(Some(storage::load_account_secrets(&account.id)?.caldav_password).filter(|password| !password.is_empty()))
+}
+
+/// La de CalDAV o, en las cuentas que entran con contrasena, la del correo.
+pub fn caldav_password_for(account: &MailAccount) -> Result<String, String> {
+    match own_caldav_password(account)? {
+        Some(password) => Ok(password),
+        None if account.provider == AccountProvider::ImapSmtp => password_for(account),
+        None => Err(format!("Falta la contraseña de CalDAV de {}. Escríbela en Configuración › Cuentas.", account.label())),
+    }
+}
+
 pub fn refresh_token_for(account: &MailAccount) -> Result<String, String> {
     if let Some(secrets) = session_secrets().get(&account.id)
         && !secrets.microsoft_refresh_token.is_empty()
@@ -145,6 +172,7 @@ pub fn has_credentials(account: &MailAccount) -> bool {
 pub fn forget_connections(account_id: &str) {
     imap::forget(account_id);
     oauth::forget(account_id);
+    caldav::forget(account_id);
 }
 
 pub fn forget_session_secrets(account_id: &str) {
@@ -377,28 +405,77 @@ pub fn fetch_profile(account: &MailAccount, access_token: &str) -> Result<graph:
     explain(account, result)
 }
 
-pub fn supports_tasks_and_contacts(account: &MailAccount) -> bool {
+/// Quien responde por las tareas o el calendario de una cuenta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Microsoft,
+    Google,
+    CalDav,
+    ThisPc,
+}
+
+/// Lo que ofrece el proveedor del correo. De un buzon compartido solo se pide permiso para el correo.
+fn provider_backend(account: &MailAccount) -> Option<Backend> {
+    match account.provider {
+        _ if account.shared_mailbox => None,
+        AccountProvider::Microsoft365 => Some(Backend::Microsoft),
+        AccountProvider::Gmail => Some(Backend::Google),
+        AccountProvider::ImapSmtp => presets::caldav_server(account).map(|_| Backend::CalDav),
+    }
+}
+
+pub fn calendar_backend(account: &MailAccount) -> Option<Backend> {
+    match account.calendar_source {
+        ServiceSource::Provider => provider_backend(account),
+        ServiceSource::CalDav => Some(Backend::CalDav),
+        ServiceSource::ThisPc | ServiceSource::None => None,
+    }
+}
+
+pub fn tasks_backend(account: &MailAccount) -> Option<Backend> {
+    match account.tasks_source {
+        // iCloud y Google no dan sus tareas por CalDAV.
+        ServiceSource::Provider => provider_backend(account)
+            .filter(|backend| *backend != Backend::CalDav || presets::caldav_server(account).is_some_and(|known| known.tasks)),
+        ServiceSource::CalDav => Some(Backend::CalDav),
+        ServiceSource::ThisPc => Some(Backend::ThisPc),
+        ServiceSource::None => None,
+    }
+}
+
+pub fn supports_tasks(account: &MailAccount) -> bool {
+    tasks_backend(account).is_some()
+}
+
+pub fn supports_contacts(account: &MailAccount) -> bool {
     account.provider != AccountProvider::ImapSmtp && !account.shared_mailbox
 }
 
-/// De un buzon compartido solo se pide permiso para el correo.
 pub fn supports_calendar(account: &MailAccount) -> bool {
-    account.provider == AccountProvider::Microsoft365 && !account.shared_mailbox
+    calendar_backend(account).is_some()
 }
 
 pub fn check_shared_mailbox(account: &MailAccount, access_token: &str) -> Result<(), String> {
     explain(account, graph::check_shared_mailbox(account, access_token))
 }
 
-const NO_TASKS_OR_CONTACTS: &str = "Esta cuenta no sincroniza tareas ni contactos.";
+const NO_TASKS: &str = "Esta cuenta no tiene tareas. Elige dónde guardarlas en Configuración › Cuentas.";
+const NO_CALENDAR: &str = "Esta cuenta no tiene calendario. Elige uno en Configuración › Cuentas.";
 
 pub fn list_tasks(account: &MailAccount) -> Result<(Vec<TaskList>, Vec<TaskItem>), String> {
-    oauth::require_tasks_and_contacts(account)?;
-    explain(account, match account.provider {
-        AccountProvider::Microsoft365 => graph::list_tasks(account),
-        AccountProvider::Gmail => gmail::list_tasks(account),
-        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
-    })
+    match tasks_backend(account) {
+        Some(Backend::Microsoft) => {
+            oauth::require_tasks_and_contacts(account)?;
+            explain(account, graph::list_tasks(account))
+        }
+        Some(Backend::Google) => {
+            oauth::require_tasks_and_contacts(account)?;
+            explain(account, gmail::list_tasks(account))
+        }
+        Some(Backend::CalDav) => caldav::list_tasks(account),
+        Some(Backend::ThisPc) => local_tasks::list_tasks(account),
+        None => Err(NO_TASKS.to_string()),
+    }
 }
 
 pub fn add_task(
@@ -407,27 +484,38 @@ pub fn add_task(
     title: &str,
     due: Option<chrono::NaiveDate>,
 ) -> Result<TaskItem, String> {
-    explain(account, match account.provider {
-        AccountProvider::Microsoft365 => graph::add_task(account, list_id, title, due),
-        AccountProvider::Gmail => gmail::add_task(account, list_id, title, due),
-        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
-    })
+    match tasks_backend(account) {
+        Some(Backend::Microsoft) => explain(account, graph::add_task(account, list_id, title, due)),
+        Some(Backend::Google) => explain(account, gmail::add_task(account, list_id, title, due)),
+        Some(Backend::CalDav) => caldav::add_task(account, list_id, title, due),
+        Some(Backend::ThisPc) => local_tasks::add_task(account, title, due),
+        None => Err(NO_TASKS.to_string()),
+    }
 }
 
 pub fn set_task_completed(account: &MailAccount, task: &TaskItem, completed: bool) -> Result<(), String> {
-    explain(account, match account.provider {
-        AccountProvider::Microsoft365 => graph::set_task_completed(account, task, completed),
-        AccountProvider::Gmail => gmail::set_task_completed(account, task, completed),
-        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
-    })
+    match tasks_backend(account) {
+        Some(Backend::Microsoft) => explain(account, graph::set_task_completed(account, task, completed)),
+        Some(Backend::Google) => explain(account, gmail::set_task_completed(account, task, completed)),
+        Some(Backend::CalDav) => caldav::set_task_completed(account, task, completed),
+        Some(Backend::ThisPc) => local_tasks::set_task_completed(account, task, completed),
+        None => Err(NO_TASKS.to_string()),
+    }
 }
 
 pub fn delete_task(account: &MailAccount, task: &TaskItem) -> Result<(), String> {
-    explain(account, match account.provider {
-        AccountProvider::Microsoft365 => graph::delete_task(account, task),
-        AccountProvider::Gmail => gmail::delete_task(account, task),
-        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
-    })
+    match tasks_backend(account) {
+        Some(Backend::Microsoft) => explain(account, graph::delete_task(account, task)),
+        Some(Backend::Google) => explain(account, gmail::delete_task(account, task)),
+        Some(Backend::CalDav) => caldav::delete_task(account, task),
+        Some(Backend::ThisPc) => local_tasks::delete_task(account, task),
+        None => Err(NO_TASKS.to_string()),
+    }
+}
+
+/// Prueba el servidor CalDAV escrito en el formulario, antes de guardarlo.
+pub fn test_caldav(account: &MailAccount, password: &str) -> Result<String, String> {
+    caldav::test_connection(account, password)
 }
 
 pub fn list_contacts(account: &MailAccount) -> Result<Vec<ContactCard>, String> {
@@ -435,7 +523,7 @@ pub fn list_contacts(account: &MailAccount) -> Result<Vec<ContactCard>, String> 
     explain(account, match account.provider {
         AccountProvider::Microsoft365 => graph::list_contacts(account),
         AccountProvider::Gmail => gmail::list_contacts(account),
-        AccountProvider::ImapSmtp => Err(NO_TASKS_OR_CONTACTS.to_string()),
+        AccountProvider::ImapSmtp => Err("Esta cuenta no sincroniza contactos.".to_string()),
     })
 }
 
@@ -447,29 +535,36 @@ pub fn contact_photo(account: &MailAccount, contact_id: &str) -> Result<Option<V
     }
 }
 
-/// Calendarios de la cuenta y eventos entre dos dias, el ultimo excluido. Solo Microsoft: Google
-/// Calendar necesitaria otro permiso de Google y las cuentas IMAP no traen calendario (CalDAV).
+/// Calendarios de la cuenta y eventos entre dos dias, el ultimo excluido.
 pub fn calendar_range(
     account: &MailAccount,
     first: chrono::NaiveDate,
     end: chrono::NaiveDate,
 ) -> Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String> {
-    match account.provider {
-        AccountProvider::Microsoft365 => explain(account, graph::calendar_range(account, first, end)),
-        AccountProvider::ImapSmtp | AccountProvider::Gmail => Err(
-            "El calendario solo está disponible en cuentas de Microsoft.".to_string(),
-        ),
+    match calendar_backend(account) {
+        Some(Backend::Microsoft) => explain(account, graph::calendar_range(account, first, end)),
+        Some(Backend::Google) => {
+            oauth::require_calendar(account)?;
+            explain(account, gmail::calendar_range(account, first, end))
+        }
+        Some(Backend::CalDav) => caldav::calendar_range(account, first, end),
+        Some(Backend::ThisPc) | None => Err(NO_CALENDAR.to_string()),
     }
 }
 
 /// Crea un evento en un calendario de la cuenta. Pide antes el permiso de escritura.
 pub fn create_event(account: &MailAccount, calendar_id: &str, event: &NewEvent) -> Result<(), String> {
-    match account.provider {
-        AccountProvider::Microsoft365 => {
+    match calendar_backend(account) {
+        Some(Backend::Microsoft) => {
             oauth::require_calendar_write(account)?;
             explain(account, graph::create_event(account, calendar_id, event))
         }
-        _ => Err("Esta cuenta no permite crear eventos.".to_string()),
+        Some(Backend::Google) => {
+            oauth::require_calendar_write(account)?;
+            explain(account, gmail::create_event(account, calendar_id, event))
+        }
+        Some(Backend::CalDav) => caldav::create_event(account, calendar_id, event),
+        Some(Backend::ThisPc) | None => Err(NO_CALENDAR.to_string()),
     }
 }
 
@@ -493,6 +588,41 @@ mod tests {
         ]);
         let names: Vec<&str> = sorted.iter().map(|item| item.name.as_str()).collect();
         assert_eq!(names, vec!["Entrada", "Papelera", "alfa", "zeta"]);
+    }
+
+    #[test]
+    fn each_account_chooses_who_keeps_its_tasks_and_calendar() {
+        let account = |provider, host: &str| MailAccount { provider, imap_host: host.to_string(), ..MailAccount::default() };
+        let backends = |account: &MailAccount| (calendar_backend(account), tasks_backend(account));
+        let microsoft = account(AccountProvider::Microsoft365, "");
+        assert_eq!(backends(&microsoft), (Some(Backend::Microsoft), Some(Backend::Microsoft)));
+        assert_eq!(backends(&account(AccountProvider::Gmail, "")), (Some(Backend::Google), Some(Backend::Google)));
+        assert_eq!(backends(&account(AccountProvider::ImapSmtp, "imap.fastmail.com")), (Some(Backend::CalDav), Some(Backend::CalDav)));
+        // Ni Apple ni Google dan sus tareas por CalDAV.
+        assert_eq!(backends(&account(AccountProvider::ImapSmtp, "imap.mail.me.com")), (Some(Backend::CalDav), None));
+        assert_eq!(backends(&account(AccountProvider::ImapSmtp, "imap.gmail.com")), (Some(Backend::CalDav), None));
+        assert_eq!(backends(&account(AccountProvider::ImapSmtp, "imap.empresa.example")), (None, None));
+        let shared = MailAccount { shared_mailbox: true, ..microsoft.clone() };
+        assert_eq!(backends(&shared), (None, None));
+
+        // El correo en Microsoft, las tareas en un servidor propio y sus contactos donde estaban.
+        let mixed = MailAccount { tasks_source: ServiceSource::CalDav, ..microsoft.clone() };
+        assert_eq!(backends(&mixed), (Some(Backend::Microsoft), Some(Backend::CalDav)));
+        assert!(supports_contacts(&mixed));
+        let local = MailAccount { tasks_source: ServiceSource::ThisPc, calendar_source: ServiceSource::None, ..microsoft };
+        assert_eq!(backends(&local), (None, Some(Backend::ThisPc)));
+    }
+
+    #[test]
+    fn caldav_uses_the_mail_password_only_for_password_accounts() {
+        let mut account = MailAccount { id: "test-caldav-secret".to_string(), ..MailAccount::default() };
+        remember_session_password(&account.id, "correo");
+        assert_eq!(caldav_password_for(&account).as_deref(), Ok("correo"));
+        account.provider = AccountProvider::Microsoft365;
+        assert!(caldav_password_for(&account).is_err());
+        remember_session_caldav_password(&account.id, "propia");
+        assert_eq!(caldav_password_for(&account).as_deref(), Ok("propia"));
+        forget_session_secrets(&account.id);
     }
 
     #[test]

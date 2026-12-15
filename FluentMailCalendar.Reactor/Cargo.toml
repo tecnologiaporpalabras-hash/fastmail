@@ -1,21 +1,26 @@
 [package]
 name = "fluent-mail-calendar-reactor"
-version = "0.2.40"
+version = "0.2.41"
 edition = "2024"
 publish = false
 
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 dirs = "6.0.0"
+iana-time-zone = "0.1"
 imap = "2.4.1"
 lettre = "0.11.22"
 mail-parser = "0.11"
 native-tls = "0.2.14"
 raw-window-handle = "0.6"
+rrule = "0.14"
 rfd = { version = "0.15", default-features = false }
+roxmltree = "0.21"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.145"
+url = "2.5"
 ureq = { version = "3.3.0", default-features = false, features = ["json", "native-tls", "gzip"] }
 windows-collections = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6" }
 windows-core = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6" }

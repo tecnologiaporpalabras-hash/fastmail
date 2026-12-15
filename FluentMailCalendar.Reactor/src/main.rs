@@ -36,7 +36,7 @@ use fluent::icons;
 use gestures::{PULL_COMMIT_DISTANCE, SWIPE_COMMIT_DISTANCE, SwipeDrag, SwipeEnd, allowed_offset, pull_distance};
 use model::{
     AccountProvider, AppPage, CalendarEvent, ContactCard, DEFAULT_SELECTION_COLOR, Draft, MailAccount, MailFolder,
-    MailMessage, SwipeAction, TaskItem,
+    MailMessage, ServiceSource, SwipeAction, TaskItem,
 };
 use services::{
     date_group, format_full_date, format_list_date, format_size, initials_from_text,
@@ -3207,6 +3207,7 @@ fn accounts_settings(state: &AppState) -> Element {
         vstack((
             saved_accounts_panel(state),
             account_form_panel(state),
+            services_panel(state),
             hstack((
                 // Un buzon compartido nuevo se anade al iniciar sesion, cuando se sabe que se puede abrir.
                 button(if form.is_new { "Añadir cuenta" } else { "Guardar cambios" })
@@ -3228,8 +3229,16 @@ fn accounts_settings(state: &AppState) -> Element {
 }
 
 fn delete_account_dialog(state: &AppState) -> ContentDialog {
+    let local_tasks = if state.form.confirm_delete { connectors::local_tasks::count(&state.form.account.id) } else { 0 };
+    let warning = match local_tasks {
+        0 => "Se borrarán de este equipo sus credenciales y su caché. El correo del servidor no se toca.".to_string(),
+        count => format!(
+            "Se borrarán de este equipo sus credenciales, su caché y {}, que no están en ningún otro sitio. El correo del servidor no se toca.",
+            if count == 1 { "una tarea".to_string() } else { format!("{count} tareas") }
+        ),
+    };
     ContentDialog::new("¿Eliminar esta cuenta?")
-        .content("Se borrarán de este equipo sus credenciales y su caché. El correo del servidor no se toca.")
+        .content(warning)
         .primary_button_text("Eliminar")
         .close_button_text("Cancelar")
         .is_open(state.form.confirm_delete)
@@ -3504,6 +3513,127 @@ fn account_form_panel(state: &AppState) -> Element {
                 .content("Recordar las credenciales, cifradas con mi usuario de Windows")
                 .on_checked(|value: bool| store::update_form(|form| form.account.remember_credentials = value)),
             provider_fields,
+        ))
+        .spacing(10.0),
+    )
+    .into()
+}
+
+/// Opciones de donde guardar las tareas o de donde traer el calendario, con la que esta en uso.
+fn service_options(account: &MailAccount, tasks: bool) -> (Vec<(ServiceSource, &'static str)>, usize) {
+    let mut options = Vec::new();
+    let known = presets::caldav_server(account);
+    match (account.provider, tasks) {
+        (AccountProvider::Microsoft365, true) => options.push((ServiceSource::Provider, "Microsoft To Do")),
+        (AccountProvider::Microsoft365, false) => options.push((ServiceSource::Provider, "Calendario de Outlook")),
+        (AccountProvider::Gmail, true) => options.push((ServiceSource::Provider, "Google Tasks")),
+        (AccountProvider::Gmail, false) => options.push((ServiceSource::Provider, "Google Calendar")),
+        (AccountProvider::ImapSmtp, true) if known.as_ref().is_some_and(|server| server.tasks) => {
+            options.push((ServiceSource::Provider, "Las de tu proveedor de correo"));
+        }
+        (AccountProvider::ImapSmtp, false) if known.is_some() => {
+            options.push((ServiceSource::Provider, "El de tu proveedor de correo"));
+        }
+        _ => {}
+    }
+    options.push((ServiceSource::CalDav, "Un servidor CalDAV"));
+    if tasks {
+        options.push((ServiceSource::ThisPc, "En este equipo"));
+    }
+    options.push((ServiceSource::None, if tasks { "Sin tareas" } else { "Sin calendario" }));
+    let source = if tasks { account.tasks_source } else { account.calendar_source };
+    let index = options.iter().position(|(option, _)| *option == source).unwrap_or(options.len() - 1);
+    (options, index)
+}
+
+fn service_picker(account: &MailAccount, tasks: bool) -> Element {
+    let (options, index) = service_options(account, tasks);
+    let sources: Vec<ServiceSource> = options.iter().map(|(source, _)| *source).collect();
+    ComboBox::new(options.iter().map(|(_, label)| *label))
+        .header(if tasks { "Tareas" } else { "Calendario" })
+        .selected_index(index as i32)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        // Tambien salta al fijar la seleccion desde el codigo: solo cuenta un cambio real.
+        .on_selection_changed(move |selected: i32| {
+            if let Some(source) = usize::try_from(selected).ok().filter(|selected| *selected != index).and_then(|selected| sources.get(selected)).copied() {
+                store::update_form(|form| {
+                    if tasks {
+                        form.account.tasks_source = source;
+                    } else {
+                        form.account.calendar_source = source;
+                    }
+                });
+            }
+        })
+        .with_key(format!("servicio:{}:{tasks}:{}:{index}", account.id, options.len()))
+        .into()
+}
+
+/// Quien guarda el calendario y las tareas de la cuenta: no tiene por que ser quien da el correo.
+fn services_panel(state: &AppState) -> Element {
+    let form = &state.form;
+    let account = &form.account;
+    if account.shared_mailbox {
+        return Element::Empty;
+    }
+    let note = |text: String| -> Element {
+        text_block(text).font_size(12.0).foreground(ThemeRef::SecondaryText).wrap().into()
+    };
+    let is_password_account = account.provider == AccountProvider::ImapSmtp;
+    let server: Element = if account.uses_caldav() {
+        let known = presets::caldav_server(account).map(|server| server.url);
+        let domain = account.email.trim().rsplit_once('@').map(|(_, domain)| domain).filter(|domain| !domain.is_empty());
+        let (server_hint, server_help) = match (&known, domain) {
+            (Some(url), _) => (url.clone(), "Si lo dejas vacío, se usa el de tu proveedor de correo.".to_string()),
+            (None, Some(domain)) if is_password_account => {
+                ("https://nube.ejemplo.com".to_string(), format!("Si lo dejas vacío, se busca en {domain}."))
+            }
+            _ => ("https://nube.ejemplo.com".to_string(), "Microsoft y Google no ofrecen CalDAV con contraseña: escribe el servidor donde quieres guardarlo.".to_string()),
+        };
+        let login = MailAccount { caldav_username: String::new(), ..account.clone() }.caldav_login().to_string();
+        vstack((
+            text_box(account.caldav_url.clone())
+                .header("Servidor CalDAV")
+                .placeholder_text(server_hint)
+                .on_text_changed(|value: String| store::update_form(|form| form.account.caldav_url = value)),
+            note(format!(
+                "{server_help} iCloud: https://caldav.icloud.com · Fastmail: https://caldav.fastmail.com · Nextcloud: la dirección de tu nube."
+            )),
+            text_box(account.caldav_username.clone())
+                .header("Usuario de CalDAV")
+                .placeholder_text(if login.is_empty() { "Si se deja vacío, se usa el correo electrónico".to_string() } else { format!("Si se deja vacío, se usa {login}") })
+                .on_text_changed(|value: String| store::update_form(|form| form.account.caldav_username = value)),
+            PasswordBox::new()
+                .value(form.caldav_password.clone())
+                .header("Contraseña de CalDAV")
+                .placeholder_text(if is_password_account {
+                    "Déjala vacía para usar la guardada o la del correo"
+                } else {
+                    "Déjala vacía para conservar la guardada"
+                })
+                .on_password_changed(|value: String| store::update_form(|form| form.caldav_password = value)),
+            note("Casi todos los proveedores piden aquí una contraseña de aplicación. Se guarda cifrada en tu equipo y solo se envía por HTTPS a ese servidor.".to_string()),
+            button("Probar CalDAV").icon(Symbol::Sync).enabled(!form.testing).on_click(store::test_caldav_form),
+        ))
+        .spacing(8.0)
+        .into()
+    } else {
+        Element::Empty
+    };
+    let local: Element = if account.tasks_source == ServiceSource::ThisPc {
+        note("Las tareas «En este equipo» no se copian a ningún servidor: no las verás en el móvil ni en otro ordenador.".to_string())
+    } else {
+        Element::Empty
+    };
+    card(
+        vstack((
+            subtitle("Calendario y tareas"),
+            note("Pueden venir de un sitio distinto al del correo. Los cambios se aplican al guardar la cuenta.".to_string()),
+            grid((service_picker(account, false), service_picker(account, true).grid_column(1)))
+                .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
+                .column_spacing(12.0),
+            local,
+            server,
         ))
         .spacing(10.0),
     )
@@ -3849,6 +3979,16 @@ mod tests {
         chrome_states.push(shared);
         let mut google = state_with_mail();
         google.form.account.provider = AccountProvider::Gmail;
+        let mut services = state_with_mail();
+        services.page = AppPage::Settings;
+        services.settings_section = store::SettingsSection::Accounts;
+        services.form.account.tasks_source = ServiceSource::ThisPc;
+        services.form.account.calendar_source = ServiceSource::CalDav;
+        chrome_states.push(services);
+        let mut calendar_access = state_with_mail();
+        calendar_access.page = AppPage::Calendar;
+        calendar_access.cal.needs_access.push("a".to_string());
+        chrome_states.push(calendar_access);
         let _ = MessageBody::default();
 
         let mut organized = state_with_mail();
@@ -4562,10 +4702,6 @@ fn pim_status(state: &AppState) -> Element {
         })
         .collect();
     vstack((vstack(bars).spacing(8.0), notice_bar(&state.pim_notice))).spacing(8.0).into()
-}
-
-fn no_sync_accounts(state: &AppState) -> bool {
-    !state.settings.accounts.iter().any(connectors::supports_tasks_and_contacts)
 }
 
 /// Version del paquete de la Store (la de Cargo con un .0 final) y arquitectura de esta compilacion.

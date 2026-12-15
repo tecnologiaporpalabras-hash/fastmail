@@ -34,6 +34,8 @@ pub struct MailCache {
 pub struct AccountSecrets {
     pub imap_smtp_password: String,
     pub microsoft_refresh_token: String,
+    /// Solo si CalDAV no usa la contrasena del correo.
+    pub caldav_password: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -42,6 +44,9 @@ struct AccountSecretDisk {
     updated_at_epoch_secs: u64,
     encrypted_imap_smtp_password: Vec<u8>,
     encrypted_microsoft_refresh_token: Vec<u8>,
+    /// Los archivos anteriores a CalDAV no lo traen.
+    #[serde(default)]
+    encrypted_caldav_password: Vec<u8>,
 }
 
 #[derive(serde::Deserialize)]
@@ -177,12 +182,20 @@ pub fn load_account_secrets(account_id: &str) -> Result<AccountSecrets, String> 
     Ok(AccountSecrets {
         imap_smtp_password: decrypt_secret_field(&disk.encrypted_imap_smtp_password)?,
         microsoft_refresh_token: decrypt_secret_field(&disk.encrypted_microsoft_refresh_token)?,
+        caldav_password: decrypt_secret_field(&disk.encrypted_caldav_password)?,
     })
 }
 
 pub fn save_imap_smtp_password(account_id: &str, password: &str) -> Result<(), String> {
     let mut disk = read_account_secret_disk(account_id)?.unwrap_or_else(empty_account_secret_disk);
     disk.encrypted_imap_smtp_password = encrypt_secret_field(password)?;
+    disk.updated_at_epoch_secs = unix_timestamp();
+    write_json(&account_secret_path(account_id), &disk)
+}
+
+pub fn save_caldav_password(account_id: &str, password: &str) -> Result<(), String> {
+    let mut disk = read_account_secret_disk(account_id)?.unwrap_or_else(empty_account_secret_disk);
+    disk.encrypted_caldav_password = encrypt_secret_field(password)?;
     disk.updated_at_epoch_secs = unix_timestamp();
     write_json(&account_secret_path(account_id), &disk)
 }
@@ -315,7 +328,7 @@ fn start_draft_writer() -> mpsc::Sender<DraftWriteRequest> {
 }
 
 /// Escritura atomica: un corte a mitad no deja el archivo anterior a medias.
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "No se pudo resolver la carpeta de configuración.".to_string())?;
@@ -583,6 +596,7 @@ fn empty_account_secret_disk() -> AccountSecretDisk {
         updated_at_epoch_secs: unix_timestamp(),
         encrypted_imap_smtp_password: Vec::new(),
         encrypted_microsoft_refresh_token: Vec::new(),
+        encrypted_caldav_password: Vec::new(),
     }
 }
 

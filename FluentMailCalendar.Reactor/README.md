@@ -41,18 +41,21 @@ de Windows; sin esa opción se olvidan al cerrar la app.
   puedes consultar el estado de cada orden y quitarla mientras está en cola o por revisar.
 - Comprueba el correo cada cinco minutos y al volver de una suspensión detectada. IMAP usa IDLE
   cuando el servidor lo admite, y Microsoft Graph usa delta para las carpetas sincronizadas.
-- **Calendario** de día, semana, mes y año con los calendarios de todas las cuentas de Microsoft 365,
+- **Calendario** de día, semana, mes y año con los calendarios de Microsoft 365, Google y CalDAV,
   cada uno con su color, la línea de «ahora» y los eventos de todo el día arriba. La columna lateral
   tiene un mini mes con puntos por calendario, la lista de próximos agrupada por día y las casillas para
   ver u ocultar cada calendario. Los **conjuntos** guardan qué calendarios se ven («Trabajo», «Casa»...)
-  y se aplican con un clic. Las tareas con fecha de To Do y Google Tasks aparecen junto a los eventos.
+  y se aplican con un clic. Las tareas con fecha aparecen junto a los eventos.
+- **Calendario y tareas, donde quieras:** cada cuenta elige en Configuración › Cuentas si usa los de su proveedor,
+  un servidor CalDAV (iCloud, Fastmail, Yahoo, GMX, Zoho, Nextcloud o el tuyo) o, para las tareas, este equipo.
+  Una cuenta de Microsoft puede, por ejemplo, guardar sus tareas en Nextcloud.
 - **Alta rápida en lenguaje natural**, en español e inglés: «Comida con Ana mañana a las 14 en Bilbao»,
   «reunión cada lunes 9:00 /trabajo», «tarea pagar la luz el viernes», «Standup every weekday at 9:30am».
   Entiende fechas, horas, rangos, duraciones, repeticiones, lugar (tras «en», «at» o «@») y el
   calendario tras «/». Enseña lo entendido antes de crear nada. Crear eventos pide el permiso
   `Calendars.ReadWrite`: las sesiones anteriores ven **Permitir crear eventos** la primera vez.
 - **Detalle del evento** con ubicación, organizador, asistentes y su respuesta, notas, enlace a la
-  videollamada (Teams, Zoom, Meet, Webex...) y **Abrir en Outlook**.
+  videollamada (Teams, Zoom, Meet, Webex...) y **Abrir en Outlook** o en Google Calendar.
 - **Bandeja inteligente:** pestañas por tema, estado y prioridad (Prioritarios, Requieren respuesta,
   Documentos, Newsletters...). Usa **Interés** en el lector o el clic derecho en una fila para marcar ejemplos y alterna entre
   **Interesantes**, **Otros** y **Todos**, también en la bandeja unificada. Con el índice local
@@ -89,9 +92,12 @@ de Windows; sin esa opción se olvidan al cerrar la app.
 - El borrado definitivo requiere conexión. Para sincronizar movimientos offline en IMAP, el
   servidor debe admitir `UID MOVE`. Si Pulse Mail pierde la confirmación de un movimiento, lo
   muestra como **Por revisar** para que puedas comprobarlo en el buzón.
-- El calendario solo se sincroniza con cuentas de Microsoft. Google Calendar necesitaría un permiso
-  más de Google y las cuentas IMAP no traen CalDAV. Tareas y Contactos se sincronizan con Microsoft y Google.
-- El alta rápida no invita a nadie (Graph enviaría las invitaciones por correo) ni edita o borra eventos.
+- Las cuentas de Google que iniciaron sesión antes de 0.2.41 deben volver a hacerlo para ver su calendario:
+  Calendario muestra **Permitir acceso**. El registro en Google Cloud necesita la Google Calendar API activada.
+- Microsoft no ofrece CalDAV, y Google solo el calendario: para usar CalDAV con esas cuentas hace falta otro
+  servidor. Apple tampoco da Recordatorios por CalDAV. Los servidores que solo admiten Digest no funcionan.
+- Los contactos se sincronizan solo con Microsoft y Google.
+- El alta rápida no invita a nadie (el proveedor enviaría las invitaciones por correo) ni edita o borra eventos.
 
 ## Compilar y ejecutar
 

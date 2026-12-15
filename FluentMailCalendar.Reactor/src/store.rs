@@ -180,6 +180,8 @@ pub struct AccountForm {
     pub imap_port: String,
     pub smtp_port: String,
     pub password: String,
+    /// Solo si el servidor CalDAV no usa la del correo.
+    pub caldav_password: String,
     pub is_new: bool,
     pub testing: bool,
     pub confirm_delete: bool,
@@ -216,6 +218,11 @@ impl AccountForm {
         account.username = account.username.trim().to_string();
         account.imap_host = account.imap_host.trim().to_string();
         account.smtp_host = account.smtp_host.trim().to_string();
+        account.caldav_url = account.caldav_url.trim().to_string();
+        account.caldav_username = account.caldav_username.trim().to_string();
+        if account.uses_caldav() {
+            connectors::caldav::server_for(&account)?;
+        }
         if account.provider == AccountProvider::ImapSmtp {
             account.imap_port = self
                 .imap_port
@@ -1201,7 +1208,7 @@ fn start_reminders() {
                         if connectors::supports_calendar(account) {
                             events.extend(connectors::calendar_range(account, today, tomorrow).map(|(_, items)| items).unwrap_or_default());
                         }
-                        if connectors::supports_tasks_and_contacts(account)
+                        if connectors::supports_tasks(account)
                             && let Ok((_, items)) = connectors::list_tasks(account)
                         {
                             tasks.extend(items);
@@ -3536,12 +3543,12 @@ pub fn drop_message_on(day: chrono::NaiveDate, text: Option<String>) {
     }
 }
 
-/// Agendar: el correo pasa a ser una tarea con fecha (To Do o Google Tasks), que se ve en el
+/// Agendar: el correo pasa a ser una tarea con fecha en la lista de su cuenta, que se ve en el
 /// calendario y en Mi dia. Los eventos necesitarian permiso de escritura en el calendario.
 pub fn schedule_message(account_id: &str, message_id: &str, day: chrono::NaiveDate) {
     let job = read(|state| {
         let message = state.find_message(account_id, message_id)?.clone();
-        let capable = |account: &&MailAccount| connectors::supports_tasks_and_contacts(account);
+        let capable = |account: &&MailAccount| connectors::supports_tasks(account);
         let account = state
             .settings
             .accounts
@@ -3554,7 +3561,7 @@ pub fn schedule_message(account_id: &str, message_id: &str, day: chrono::NaiveDa
         Some((account, message, list))
     });
     let Some((account, message, list)) = job else {
-        set_notice(Severity::Warning, "Para agendar correos hace falta una cuenta de Microsoft 365 o Gmail con tareas.");
+        set_notice(Severity::Warning, "Para agendar correos hace falta una cuenta con tareas. Elige dónde guardarlas en Configuración › Cuentas.");
         return;
     };
     let title = if message.subject.trim().is_empty() { "(Sin asunto)".to_string() } else { message.subject.trim().to_string() };
@@ -3871,7 +3878,7 @@ impl SettingsSection {
     /// Lo que hay dentro de cada seccion, para el buscador de Configuración. Sin tildes.
     fn contents(self) -> &'static str {
         match self {
-            Self::Accounts => "correo añadir eliminar contraseña servidor imap smtp gmail outlook microsoft icloud buzon compartido imagen color iniciar sesion",
+            Self::Accounts => "correo añadir eliminar contraseña servidor imap smtp gmail outlook microsoft icloud buzon compartido imagen color iniciar sesion calendario tareas caldav google nextcloud fastmail",
             Self::General => "sincronizar cada cinco minutos html ortografia idioma deslizar gestos atajos teclado",
             Self::Appearance => "fondo imagen color seleccion tarjetas cinta pestañas lista compacta carpetas mi dia visibilidad",
             Self::Notifications => "avisos sonido citas recordatorios tareas numero barra de tareas globo",
@@ -3938,7 +3945,7 @@ pub fn set_page(page: AppPage) {
             }
             let missing = read(|state| {
                 state.settings.accounts.iter().any(|account| {
-                    connectors::supports_tasks_and_contacts(account)
+                    (connectors::supports_tasks(account) || connectors::supports_contacts(account))
                         && !state.pim.get(&account.id).is_some_and(|pim| pim.loaded)
                 })
             });
@@ -3994,7 +4001,7 @@ pub fn shared_login_candidate(accounts: &[MailAccount], shared: &MailAccount) ->
     let wanted = domain(&shared.email);
     accounts
         .iter()
-        .find(|item| connectors::supports_calendar(item) && !wanted.is_empty() && domain(&item.email) == wanted)
+        .find(|item| item.provider == AccountProvider::Microsoft365 && !item.shared_mailbox && !wanted.is_empty() && domain(&item.email) == wanted)
         .map(|item| item.email.trim().to_string())
         .unwrap_or_default()
 }
@@ -4113,6 +4120,20 @@ fn set_form_status(severity: Severity, text: impl Into<String>) {
     mutate(|state| state.form.status = Some(Notice::new(severity, text)));
 }
 
+/// La contrasena propia de CalDAV, que puede faltar: entonces vale la del correo. Va antes que las
+/// demas credenciales, porque estas vacian el disco cuando no se quiere recordar nada.
+fn apply_caldav_password(account: &MailAccount, typed: &str) -> Result<(), String> {
+    let password = match typed {
+        "" => connectors::own_caldav_password(account)?.unwrap_or_default(),
+        typed => typed.to_string(),
+    };
+    if password.is_empty() {
+        return Ok(());
+    }
+    connectors::remember_session_caldav_password(&account.id, &password);
+    if account.remember_credentials { storage::save_caldav_password(&account.id, &password) } else { Ok(()) }
+}
+
 fn apply_credentials(account: &MailAccount, password: &str) -> String {
     if account.provider != AccountProvider::ImapSmtp {
         if !account.remember_credentials {
@@ -4160,19 +4181,25 @@ fn persist_settings(settings: &UserSettings) -> Result<(), String> {
 
 /// Valida y guarda el formulario. Devuelve la cuenta guardada.
 fn save_form_inner() -> Result<(MailAccount, String), String> {
-    let (mut account, password) = read(|state| -> Result<_, String> {
+    let (mut account, password, caldav_password) = read(|state| -> Result<_, String> {
         let account = state.form.resolved_account()?;
         let password = presets::normalize_password(&account, &state.form.password);
-        Ok((account, password))
+        Ok((account, password, state.form.caldav_password.trim().to_string()))
     })?;
+    apply_caldav_password(&account, &caldav_password)?;
     let note = apply_credentials(&account, &password);
+    let mut services_changed = !caldav_password.is_empty() || (!password.is_empty() && account.provider == AccountProvider::ImapSmtp);
     let settings = mutate(|state| {
         match state.settings.accounts.iter_mut().find(|item| item.id == account.id) {
             Some(existing) => {
+                services_changed |= !existing.same_services(&account);
                 account.logo.clone_from(&existing.logo);
                 *existing = account.clone();
             }
-            None => state.settings.accounts.push(account.clone()),
+            None => {
+                services_changed = true;
+                state.settings.accounts.push(account.clone());
+            }
         }
         state.mail.entry(account.id.clone()).or_default();
         if state.selected_account_id.is_empty() {
@@ -4180,12 +4207,35 @@ fn save_form_inner() -> Result<(MailAccount, String), String> {
         }
         state.form.is_new = false;
         state.form.password.clear();
+        state.form.caldav_password.clear();
         state.form.account = account.clone();
         state.settings.clone()
     });
     persist_settings(&settings)?;
     connectors::forget_connections(&account.id);
+    if services_changed {
+        reload_services(&account);
+    }
     Ok((account, note))
+}
+
+/// Las tareas o el calendario de la cuenta vienen ahora de otro sitio: se olvida lo que se veia.
+fn reload_services(account: &MailAccount) {
+    let (had_tasks, had_calendar) = mutate(|state| {
+        let had_calendar = state.calendar_range.is_some();
+        state.calendar_events.retain(|event| event.account_id != account.id);
+        state.cal.calendars.retain(|calendar| calendar.account_id != account.id);
+        state.cal.needs_access.retain(|id| *id != account.id);
+        let known = state.pim.remove(&account.id).is_some();
+        // Con las de otras cuentas ya a la vista, las de esta no deben esperar a cambiar de pagina.
+        (known || !state.pim.is_empty(), had_calendar)
+    });
+    if had_tasks {
+        load_tasks_and_contacts();
+    }
+    if had_calendar {
+        refresh_calendar();
+    }
 }
 
 pub fn save_form() {
@@ -4253,6 +4303,40 @@ pub fn test_form(test_smtp: bool) {
     });
 }
 
+/// Prueba el servidor CalDAV escrito en el formulario.
+pub fn test_caldav_form() {
+    let prepared = read(|state| -> Result<_, String> {
+        let account = state.form.resolved_account()?;
+        let password = match state.form.caldav_password.trim() {
+            "" => match connectors::own_caldav_password(&account)? {
+                Some(password) => password,
+                None if account.provider == AccountProvider::ImapSmtp => form_password_or_stored(&account, &state.form.password)?,
+                None => return Err("Escribe la contraseña del servidor CalDAV.".to_string()),
+            },
+            typed => typed.to_string(),
+        };
+        Ok((account, password))
+    });
+    let (account, password) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return set_form_status(Severity::Error, error),
+    };
+    mutate(|state| {
+        state.form.testing = true;
+        state.form.status = Some(Notice::new(Severity::Info, "Probando el servidor CalDAV..."));
+    });
+    spawn("test-caldav", move || {
+        let result = connectors::test_caldav(&account, &password);
+        mutate(|state| {
+            state.form.testing = false;
+            state.form.status = Some(match result {
+                Ok(message) => Notice::new(Severity::Success, message),
+                Err(error) => Notice::new(Severity::Error, error),
+            });
+        });
+    });
+}
+
 pub fn request_delete_account() {
     update_form(|form| form.confirm_delete = true);
 }
@@ -4274,6 +4358,10 @@ fn delete_account(account_id: &str) {
         state.settings.accounts.retain(|account| account.id != account_id);
         state.mail.remove(account_id);
         state.sent_activity.remove(account_id);
+        state.pim.remove(account_id);
+        state.calendar_events.retain(|event| event.account_id != account_id);
+        state.cal.calendars.retain(|calendar| calendar.account_id != account_id);
+        state.cal.needs_access.retain(|id| id != account_id);
         state.bodies.retain(|key, _| !key.starts_with(&format!("{account_id}\u{1}")));
         if state.selected_account_id == account_id {
             let next = state.settings.accounts.first().map(|account| account.id.clone()).unwrap_or_default();
@@ -4296,6 +4384,7 @@ fn delete_account(account_id: &str) {
             storage::clear_mail_cache(account_id)
         },
         smart::forget_account(account_id),
+        connectors::local_tasks::forget_account(account_id),
     ];
     match results.into_iter().find_map(Result::err) {
         Some(error) => set_form_status(Severity::Error, format!("La cuenta se quitó, pero: {error}")),
@@ -4464,8 +4553,10 @@ fn finish_web_login(candidate: &MailAccount, token: &connectors::oauth::Token) -
     });
     persist_settings(&settings)?;
     sync_with_new_settings(&account.id);
-    if connectors::supports_calendar(&account) && read(|state| state.calendar_events.is_empty()) {
-        load_calendar();
+    // Puede ser la primera vez que se permite leer su calendario.
+    if connectors::supports_calendar(&account) {
+        mutate(|state| state.cal.needs_access.retain(|id| *id != account.id));
+        refresh_calendar();
     }
     let reload = mutate(|state| {
         if let Some(page) = state.return_page.take() {
@@ -4733,7 +4824,13 @@ fn contact_sort_key(contact: &ContactCard) -> String {
 
 pub fn load_tasks_and_contacts() {
     let accounts: Vec<MailAccount> = read(|state| {
-        state.settings.accounts.iter().filter(|account| connectors::supports_tasks_and_contacts(account)).cloned().collect()
+        state
+            .settings
+            .accounts
+            .iter()
+            .filter(|account| connectors::supports_tasks(account) || connectors::supports_contacts(account))
+            .cloned()
+            .collect()
     });
     for account in accounts {
         let started = mutate(|state| {
@@ -4749,9 +4846,14 @@ pub fn load_tasks_and_contacts() {
             continue;
         }
         spawn("tasks-contacts", move || {
-            let tasks = connectors::list_tasks(&account);
-            let contacts = connectors::list_contacts(&account);
+            let tasks = if connectors::supports_tasks(&account) { connectors::list_tasks(&account) } else { Ok(Default::default()) };
+            let contacts = if connectors::supports_contacts(&account) { connectors::list_contacts(&account) } else { Ok(Vec::new()) };
             mutate(|state| {
+                // Si entretanto la cuenta se ha quitado o guarda sus tareas en otro sitio, esto ya no vale.
+                let current = state.settings.accounts.iter().find(|item| item.id == account.id);
+                if current.is_none_or(|item| !item.same_services(&account)) {
+                    return;
+                }
                 let pim = state.pim.entry(account.id.clone()).or_default();
                 pim.loading = false;
                 pim.loaded = true;

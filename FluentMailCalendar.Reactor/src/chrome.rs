@@ -1129,7 +1129,10 @@ pub fn news_card() -> Element {
     card(vstack((text_block("Novedades").semibold(), text_block(NEWS_TEXT).foreground(ThemeRef::SecondaryText).wrap())).spacing(6.0)).into()
 }
 
-const NEWS_TEXT: &str = "0.2.40\n\
+const NEWS_TEXT: &str = "0.2.41\n\
+· El calendario ya no es solo de Microsoft: también se ve el de Google (Pulse Mail te pedirá permiso una vez) y, por CalDAV, el de iCloud, Fastmail, Yahoo, GMX, Zoho, Nextcloud o tu propio servidor.\n\
+· Cada cuenta elige de dónde trae el calendario y dónde guarda las tareas: su proveedor, un servidor CalDAV o este equipo (Configuración › Cuentas › Calendario y tareas).\n\n\
+0.2.40\n\
 · Al buscar, filtrar o eliminar, la lista ya no descoloca ni esconde correos.\n\n\
 0.2.39\n\
 · Diseño en tarjetas, con fondos a elegir y la visibilidad que prefieras (Configuración › Apariencia).\n\

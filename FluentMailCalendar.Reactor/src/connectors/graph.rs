@@ -50,6 +50,8 @@ pub fn https_agent() -> &'static ureq::Agent {
             )
             .http_status_as_error(false)
             .max_redirects(0)
+            // CalDAV usa PROPFIND y REPORT.
+            .allow_non_standard_methods(true)
             .timeout_global(Some(Duration::from_secs(120)))
             .timeout_connect(Some(Duration::from_secs(15)))
             .build()
@@ -612,9 +614,6 @@ fn calendar_from_json(account_id: &str, value: &Value) -> CalendarInfo {
     }
 }
 
-/// Las notas se muestran en el detalle; las de las invitaciones de Teams pueden ser largas.
-const MAX_NOTES: usize = 4000;
-
 fn event_from_json(value: &Value, calendar: &CalendarInfo) -> CalendarEvent {
     // Se pide en UTC con `Prefer`: aqui se convierte a la hora local del equipo.
     let parse = |key: &str| -> Option<DateTime<Local>> {
@@ -635,16 +634,7 @@ fn event_from_json(value: &Value, calendar: &CalendarInfo) -> CalendarEvent {
     } else {
         (start.map(|date| date.timestamp()), end.map(|date| date.timestamp()))
     };
-    let time = match (start, end) {
-        (Some(start), _) if is_all_day => format!("{} - Todo el día", start.format("%d/%m")),
-        (Some(start), Some(end)) => format!(
-            "{} {} - {}",
-            start.format("%d/%m"),
-            start.format("%H:%M"),
-            end.format("%H:%M")
-        ),
-        _ => "Hora no disponible".to_string(),
-    };
+    let time = super::events::time_text(start_epoch, end_epoch, is_all_day);
     let text_or = |pointer: &str, fallback: &str| {
         value
             .pointer(pointer)
@@ -669,12 +659,9 @@ fn event_from_json(value: &Value, calendar: &CalendarInfo) -> CalendarEvent {
         (_, Some(address)) => address.to_string(),
         _ => String::new(),
     };
-    let mut notes = value["body"]["content"].as_str().unwrap_or_default().replace("\r\n", "\n").trim().to_string();
+    let mut notes = super::events::clip_notes(value["body"]["content"].as_str().unwrap_or_default());
     if notes.is_empty() {
-        notes = value["bodyPreview"].as_str().unwrap_or_default().trim().to_string();
-    }
-    if notes.chars().count() > MAX_NOTES {
-        notes = notes.chars().take(MAX_NOTES).collect::<String>() + "…";
+        notes = super::events::clip_notes(value["bodyPreview"].as_str().unwrap_or_default());
     }
     let online_url = value["onlineMeeting"]["joinUrl"]
         .as_str()

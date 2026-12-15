@@ -63,6 +63,33 @@ pub fn app_password_guide(account: &MailAccount) -> Option<&'static AppPasswordG
     }
 }
 
+/// Servidor CalDAV de un proveedor de correo conocido, al que se entra con la misma contrasena.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalDavServer {
+    pub url: String,
+    /// Da tambien listas de tareas. Apple y Google no: Recordatorios y Google Tasks van por su cuenta.
+    pub tasks: bool,
+}
+
+pub fn caldav_server(account: &MailAccount) -> Option<CalDavServer> {
+    if account.provider != AccountProvider::ImapSmtp {
+        return None;
+    }
+    let server = |url: &str, tasks: bool| Some(CalDavServer { url: url.to_string(), tasks });
+    match account.imap_host.trim().to_ascii_lowercase().as_str() {
+        ICLOUD_IMAP_HOST => server("https://caldav.icloud.com/", false),
+        GMAIL_IMAP_HOST => server(&format!("https://www.google.com/calendar/dav/{}/events/", account.login_name()), false),
+        "imap.fastmail.com" => server("https://caldav.fastmail.com/", true),
+        "imap.mail.yahoo.com" => server("https://caldav.calendar.yahoo.com/", true),
+        "imap.aol.com" => server("https://caldav.aol.com/", true),
+        "imap.gmx.com" => server("https://caldav.gmx.com/", true),
+        "imap.gmx.net" => server("https://caldav.gmx.net/", true),
+        "imap.zoho.com" => server("https://calendar.zoho.com/", true),
+        "imap.zoho.eu" => server("https://calendar.zoho.eu/", true),
+        _ => None,
+    }
+}
+
 const APP_PASSWORD_NOTE: &str =
     "Este proveedor exige una contraseña de aplicación; tu contraseña normal será rechazada.";
 
@@ -256,6 +283,9 @@ pub fn error_hint(account: &MailAccount, error: &str) -> Option<String> {
         if ["invaliduser", "resourcenotfound", "nonexistentmailbox", "mailboxnotenabled"].iter().any(|needle| lower.contains(needle)) {
             return Some(format!("{mailbox} no es un buzón de tu empresa. Revisa la dirección; los grupos y las listas de distribución no tienen buzón compartido."));
         }
+    }
+    if lower.contains("has not been used in project") || lower.contains("accessnotconfigured") {
+        return Some("Falta activar esa API en el proyecto de Google Cloud de Pulse Mail.".to_string());
     }
     let is_auth = ["authenticationfailed", "authentication failed", "invalid credentials", "login failed", "username and password", "logon failure", "incorrect", "535", "534"]
         .iter()

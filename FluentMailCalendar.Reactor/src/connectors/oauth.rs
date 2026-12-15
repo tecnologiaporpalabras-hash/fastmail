@@ -33,12 +33,17 @@ const GRAPH_MAIL_SCOPES: &str = "offline_access User.Read Mail.ReadWrite Mail.Se
 const GRAPH_SHARED_SCOPES: &str = "offline_access User.Read Mail.ReadWrite.Shared Mail.Send.Shared";
 /// Un permiso nuevo no llega al token hasta que el usuario vuelve a iniciar sesion.
 pub const NEEDS_CONSENT: &str = "Falta permitir el acceso a tareas y contactos.";
+/// Las sesiones de Google anteriores a Google Calendar no incluyen su permiso.
+pub const NEEDS_CALENDAR_ACCESS: &str = "Falta permitir el acceso a tu calendario.";
 pub const NEEDS_CALENDAR_CONSENT: &str = "Falta permitir que Pulse Mail cree eventos en tu calendario.";
 const GOOGLE_AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
 /// Leer, organizar y enviar. No incluye borrar para siempre: eso exigiria el acceso total.
 const GMAIL_SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
-const GOOGLE_SCOPES: &str = "openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/contacts.readonly";
+/// De Google Calendar solo se piden los eventos y la lista de calendarios, no su configuracion.
+const GOOGLE_SCOPES: &str = "openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/contacts.readonly https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+/// Lo que aceptaron las cuentas anteriores al calendario: correo, tareas y contactos deben seguir.
+const GOOGLE_NO_CALENDAR_SCOPES: &str = "openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/contacts.readonly";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DONE_PAGE: &str = "<!doctype html><html lang=\"es\"><meta charset=\"utf-8\"><title>Pulse Mail</title>\
 <body style=\"font:16px 'Segoe UI',sans-serif;text-align:center;margin-top:20vh\">\
@@ -128,7 +133,7 @@ pub fn endpoints(account: &MailAccount) -> Result<Endpoints, String> {
             authorize_url: GOOGLE_AUTHORIZE.to_string(),
             token_url: GOOGLE_TOKEN.to_string(),
             scopes: GOOGLE_SCOPES,
-            fallback_scopes: &[],
+            fallback_scopes: &[GOOGLE_NO_CALENDAR_SCOPES],
             client_id: builtin_google_client()
                 .ok_or_else(|| "Esta versión no incluye el Client ID de Google.".to_string())?,
             client_secret: builtin_google_secret(),
@@ -208,6 +213,21 @@ pub fn require_tasks_and_contacts(account: &MailAccount) -> Result<(), String> {
     }
 }
 
+/// La sesion permite leer el calendario. Las de Microsoft lo permitieron desde el principio.
+pub fn require_calendar(account: &MailAccount) -> Result<(), String> {
+    access_token(account)?;
+    match access_tokens().get(&account.id) {
+        Some(entry) if account.provider == AccountProvider::Gmail && !can_read_google_calendar(&entry.scope) => {
+            Err(NEEDS_CALENDAR_ACCESS.to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn can_read_google_calendar(scope: &str) -> bool {
+    scope.is_empty() || (scope.contains("auth/calendar.events") && scope.contains("auth/calendar.calendarlist"))
+}
+
 /// La sesion permite crear eventos. Sin el permiso, hay que volver a iniciarla.
 pub fn require_calendar_write(account: &MailAccount) -> Result<(), String> {
     access_token(account)?;
@@ -218,7 +238,8 @@ pub fn require_calendar_write(account: &MailAccount) -> Result<(), String> {
 }
 
 fn can_write_calendar(scope: &str) -> bool {
-    scope.is_empty() || scope.to_ascii_lowercase().contains("calendars.readwrite")
+    let scope = scope.to_ascii_lowercase();
+    scope.is_empty() || scope.contains("calendars.readwrite") || scope.contains("auth/calendar.events")
 }
 
 fn has_tasks_and_contacts(scope: &str) -> bool {
@@ -498,7 +519,7 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// 48 bytes aleatorios en base64url: 64 caracteres validos como `code_verifier` y como `state`.
-fn random_token() -> Result<String, String> {
+pub fn random_token() -> Result<String, String> {
     let mut bytes = [0_u8; 48];
     // SAFETY: el puntero y la longitud describen `bytes`, que vive durante toda la llamada.
     let status = unsafe {
@@ -722,6 +743,11 @@ mod tests {
         assert!(GRAPH_SCOPES.contains("offline_access"));
         assert!(GOOGLE_SCOPES.contains(GMAIL_SCOPE));
         assert!(!GOOGLE_SCOPES.contains("https://mail.google.com/"));
+        // Una sesion anterior a Google Calendar sigue leyendo correo, tareas y contactos.
+        assert!(GOOGLE_SCOPES.starts_with(GOOGLE_NO_CALENDAR_SCOPES));
+        assert!(can_read_google_calendar(GOOGLE_SCOPES) && can_write_calendar(GOOGLE_SCOPES));
+        assert!(!can_read_google_calendar(GOOGLE_NO_CALENDAR_SCOPES) && !can_write_calendar(GOOGLE_NO_CALENDAR_SCOPES));
+        assert!(has_tasks_and_contacts(GOOGLE_NO_CALENDAR_SCOPES));
     }
 
     #[test]

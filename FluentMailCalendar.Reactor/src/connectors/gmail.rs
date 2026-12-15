@@ -6,9 +6,10 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::graph::{Profile, https_agent};
-use super::{Conversation, MessagePage, QueuedMoveError, ServerSearchPage, imap, oauth, relocated_message, smtp};
+use super::{Conversation, events, MessagePage, QueuedMoveError, ServerSearchPage, imap, oauth, relocated_message, smtp};
 use crate::model::{
-    ContactCard, Draft, FolderRole, MailAccount, MailFolder, MailMessage, MessageBody, TaskItem, TaskList,
+    CalendarEvent, CalendarInfo, ContactCard, Draft, EventAttendee, FolderRole, MailAccount, MailFolder, MailMessage,
+    MessageBody, NewEvent, TaskItem, TaskList,
     parse_recipients, recipient_address,
 };
 use crate::services::mail_search::{MailSearch, SearchField};
@@ -16,6 +17,7 @@ use crate::services::mail_search::{MailSearch, SearchField};
 const GMAIL_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const TASKS_BASE: &str = "https://tasks.googleapis.com/tasks/v1";
 const PEOPLE_BASE: &str = "https://people.googleapis.com/v1";
+const CALENDAR_BASE: &str = "https://www.googleapis.com/calendar/v3";
 const USERINFO: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
 /// Gmail no tiene etiqueta de archivo: es el correo que ha salido de la bandeja de entrada.
 const ARCHIVE_ID: &str = "FM_ARCHIVE";
@@ -176,6 +178,131 @@ pub fn delete_task(account: &MailAccount, task: &TaskItem) -> Result<(), String>
 
 pub fn list_contacts(account: &MailAccount) -> Result<Vec<ContactCard>, String> {
     Client::new(PEOPLE_BASE, &oauth::access_token(account)?).list_contacts()
+}
+
+/// Calendarios de la cuenta y sus eventos entre dos dias, el ultimo excluido.
+pub fn calendar_range(
+    account: &MailAccount,
+    first: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+) -> Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String> {
+    Client::new(CALENDAR_BASE, &oauth::access_token(account)?).calendar_range(&account.id, first, end)
+}
+
+pub fn create_event(account: &MailAccount, calendar_id: &str, event: &NewEvent) -> Result<(), String> {
+    Client::new(CALENDAR_BASE, &oauth::access_token(account)?).create_event(calendar_id, event, events::local_zone())
+}
+
+fn calendar_from_json(account_id: &str, value: &Value) -> CalendarInfo {
+    let text = |key: &str| value[key].as_str().unwrap_or_default().trim();
+    let name = [text("summaryOverride"), text("summary")].into_iter().find(|name| !name.is_empty()).unwrap_or("Calendario");
+    CalendarInfo {
+        id: text("id").to_string(),
+        account_id: account_id.to_string(),
+        name: name.to_string(),
+        color: Some(text("backgroundColor")).filter(|color| color.len() == 7 && color.starts_with('#')).unwrap_or_default().to_uppercase(),
+        can_edit: matches!(text("accessRole"), "owner" | "writer"),
+        is_default: value["primary"].as_bool().unwrap_or(false),
+    }
+}
+
+/// `None` si no es un evento que mostrar: los cancelados y la marca de «desde donde trabajo».
+fn event_from_json(value: &Value, calendar: &CalendarInfo) -> Option<CalendarEvent> {
+    if value["status"].as_str() == Some("cancelled") || value["eventType"].as_str() == Some("workingLocation") {
+        return None;
+    }
+    let text = |value: &Value| value.as_str().unwrap_or_default().trim().to_string();
+    let all_day = value["start"]["date"].is_string();
+    let moment = |key: &str| -> Option<i64> {
+        if all_day {
+            // Fechas sin zona: son dias del equipo, no instantes.
+            crate::planner::parse_day(value[key]["date"].as_str()?).map(crate::planner::local_midnight)
+        } else {
+            chrono::DateTime::parse_from_rfc3339(value[key]["dateTime"].as_str()?).ok().map(|date| date.timestamp())
+        }
+    };
+    let (start, end) = (moment("start"), moment("end"));
+    let person = |value: &Value| Some(text(&value["displayName"])).filter(|name| !name.is_empty()).unwrap_or_else(|| text(&value["email"]));
+    let attendees = value["attendees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| EventAttendee {
+            name: text(&item["displayName"]),
+            email: text(&item["email"]),
+            response: match item["responseStatus"].as_str().unwrap_or_default() {
+                "accepted" => "accepted",
+                "declined" => "declined",
+                "tentative" => "tentativelyAccepted",
+                _ => "none",
+            }
+            .to_string(),
+            kind: if item["resource"].as_bool() == Some(true) {
+                "resource"
+            } else if item["optional"].as_bool() == Some(true) {
+                "optional"
+            } else {
+                "required"
+            }
+            .to_string(),
+        })
+        .collect();
+    let video = value["conferenceData"]["entryPoints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["entryPointType"].as_str() == Some("video"))
+        .map(|entry| text(&entry["uri"]));
+    let description = value["description"].as_str().unwrap_or_default();
+    // Google admite HTML en la descripcion; si no lo lleva, sus saltos de linea deben conservarse.
+    let is_html = ["<br", "<p>", "<a ", "<b>", "<ul>", "<div", "<span", "</"].iter().any(|tag| description.contains(tag));
+    let title = text(&value["summary"]);
+    Some(CalendarEvent {
+        // El mismo evento puede estar en dos calendarios de la cuenta.
+        id: format!("{}/{}", calendar.id, text(&value["id"])),
+        title: if title.is_empty() { "(Sin título)".to_string() } else { title },
+        start_epoch: start,
+        end_epoch: end,
+        all_day,
+        time: events::time_text(start, end, all_day),
+        location: text(&value["location"]),
+        calendar: calendar.name.clone(),
+        account_id: calendar.account_id.clone(),
+        calendar_id: calendar.id.clone(),
+        notes: events::clip_notes(&if is_html { crate::store::templates::html_to_text(description) } else { description.to_string() }),
+        organizer: person(&value["organizer"]),
+        attendees,
+        online_url: video.filter(|url| !url.is_empty()).unwrap_or_else(|| text(&value["hangoutLink"])),
+        web_link: text(&value["htmlLink"]),
+        recurring: value["recurringEventId"].as_str().is_some_and(|id| !id.is_empty()),
+        cancelled: false,
+        show_as: match (value["eventType"].as_str(), value["transparency"].as_str(), value["status"].as_str()) {
+            (Some("outOfOffice"), _, _) => "oof",
+            (_, Some("transparent"), _) => "free",
+            (_, _, Some("tentative")) => "tentative",
+            _ => "busy",
+        }
+        .to_string(),
+    })
+}
+
+/// Sin asistentes: invitar a alguien envia correo en nombre del usuario.
+fn new_event_json(event: &NewEvent, zone: chrono_tz::Tz) -> Value {
+    let moment = |value: chrono::NaiveDateTime| {
+        if event.all_day {
+            json!({"date": value.date().to_string()})
+        } else {
+            json!({"dateTime": value.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": zone.name()})
+        }
+    };
+    let mut body = json!({"summary": event.title, "start": moment(event.start), "end": moment(event.end)});
+    if !event.location.trim().is_empty() {
+        body["location"] = json!(event.location.trim());
+    }
+    if let Some(rule) = &event.recurrence {
+        body["recurrence"] = json!([format!("RRULE:{}", events::recurrence_rule(rule, event, zone))]);
+    }
+    body
 }
 
 fn task_from_json(list_id: &str, value: &Value) -> TaskItem {
@@ -428,6 +555,44 @@ impl Client {
     fn delete_task(&self, task: &TaskItem) -> Result<(), String> {
         let path = format!("/lists/{}/tasks/{}", encode(&task.list_id), encode(&task.id));
         self.change("DELETE", &path, None).map(drop)
+    }
+
+    fn calendar_range(
+        &self,
+        account_id: &str,
+        first: chrono::NaiveDate,
+        end: chrono::NaiveDate,
+    ) -> Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String> {
+        // `freeBusyReader` solo deja saber si hay hueco, no que eventos hay.
+        let mut calendars: Vec<CalendarInfo> = self
+            .paged("/users/me/calendarList?maxResults=250&minAccessRole=reader", "items")?
+            .iter()
+            .map(|item| calendar_from_json(account_id, item))
+            .collect();
+        calendars.sort_by_key(|calendar| !calendar.is_default);
+        let moment = |day: chrono::NaiveDate| {
+            let start = chrono::DateTime::from_timestamp(crate::planner::local_midnight(day), 0).unwrap_or_default();
+            encode(&start.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        };
+        let (from, to) = (moment(first), moment(end));
+        let mut found = Vec::new();
+        for calendar in &calendars {
+            let path = format!(
+                "/calendars/{}/events?singleEvents=true&orderBy=startTime&maxResults=2500&timeMin={from}&timeMax={to}",
+                encode(&calendar.id)
+            );
+            match self.paged(&path, "items") {
+                Ok(items) => found.extend(items.iter().filter_map(|item| event_from_json(item, calendar))),
+                // Una suscripcion cuyo calendario ya no existe sigue en la lista: no impide ver los demas.
+                Err(error) if error.contains("Not Found") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((calendars, found))
+    }
+
+    fn create_event(&self, calendar_id: &str, event: &NewEvent, zone: chrono_tz::Tz) -> Result<(), String> {
+        self.post(&format!("/calendars/{}/events", encode(calendar_id)), &new_event_json(event, zone)).map(drop)
     }
 
     fn list_contacts(&self) -> Result<Vec<ContactCard>, String> {
@@ -927,6 +1092,76 @@ mod tests {
         assert_eq!(sent[0].0, "/messages/send");
         let encoded = sent[0].1["raw"].as_str().expect("raw");
         assert!(!encoded.contains(['+', '/', '=']), "base64url sin relleno");
+    }
+
+    #[test]
+    fn google_calendars_and_their_events_are_read() {
+        let (base, log) = fake_graph(|request| {
+            let path = &request.path;
+            let body = if path.contains("/calendarList") {
+                json!({"items": [
+                    {"id": "es.spain#holiday@group.v.calendar.google.com", "summary": "Festivos", "accessRole": "reader", "backgroundColor": "#16a765"},
+                    {"id": "borrado@x", "summary": "Ya no existe", "accessRole": "reader"},
+                    {"id": "ana@gmail.com", "summary": "ana@gmail.com", "summaryOverride": "Ana", "primary": true, "accessRole": "owner"},
+                ]})
+            } else if path.contains("/calendars/ana%40gmail.com/") && !path.contains("pageToken") {
+                json!({"nextPageToken": "p2", "items": [
+                    {"id": "e1", "summary": "Reunión", "start": {"dateTime": "2026-07-06T09:00:00+02:00"}, "end": {"dateTime": "2026-07-06T10:00:00+02:00"},
+                     "description": "Hola<br>Trae <b>todo</b>", "location": "Bilbao", "recurringEventId": "serie", "htmlLink": "https://calendar.google.com/e1",
+                     "hangoutLink": "https://meet.google.com/x", "organizer": {"email": "eva@example.com"},
+                     "attendees": [{"email": "luis@example.com", "responseStatus": "tentative", "optional": true}]},
+                    {"id": "e2", "status": "cancelled"},
+                    {"id": "e3", "eventType": "workingLocation", "start": {"date": "2026-07-06"}, "end": {"date": "2026-07-07"}},
+                ]})
+            } else if path.contains("/calendars/ana%40gmail.com/") {
+                json!({"items": [{"id": "e4", "start": {"date": "2026-07-08"}, "end": {"date": "2026-07-10"}, "transparency": "transparent"}]})
+            } else if path.contains("borrado") {
+                return (404, json!({"error": {"message": "Not Found"}}).to_string());
+            } else {
+                json!({"items": []})
+            };
+            (200, body.to_string())
+        });
+        let day = |text: &str| text.parse::<chrono::NaiveDate>().expect("dia");
+        let (calendars, events) = Client::new(&base, "t").calendar_range("a", day("2026-07-01"), day("2026-08-01")).expect("calendario");
+        assert_eq!((calendars.len(), calendars[0].name.as_str(), calendars[0].is_default, calendars[0].can_edit), (3, "Ana", true, true));
+        assert_eq!((calendars[1].color.as_str(), calendars[1].can_edit), ("#16A765", false));
+        assert_eq!(events.len(), 2);
+        let meeting = &events[0];
+        assert_eq!(meeting.start_epoch, chrono::DateTime::parse_from_rfc3339("2026-07-06T07:00:00Z").ok().map(|date| date.timestamp()));
+        assert_eq!(meeting.notes, "Hola\nTrae todo");
+        assert_eq!((meeting.recurring, meeting.organizer.as_str(), meeting.online_url.as_str()), (true, "eva@example.com", "https://meet.google.com/x"));
+        assert_eq!((meeting.attendees[0].response.as_str(), meeting.attendees[0].kind.as_str()), ("tentativelyAccepted", "optional"));
+        let holiday = &events[1];
+        assert!(holiday.all_day && holiday.show_as == "free" && holiday.title == "(Sin título)");
+        assert_eq!(holiday.end_epoch, Some(crate::planner::local_midnight(day("2026-07-10"))));
+        let log = log.lock().expect("log");
+        assert!(log.iter().any(|request| request.path.contains("singleEvents=true") && request.path.contains("timeMin=2026")));
+    }
+
+    #[test]
+    fn a_new_google_event_keeps_its_hour_and_zone() {
+        use crate::quick_add::{Frequency, Recurrence};
+        let day: chrono::NaiveDate = "2026-07-06".parse().expect("dia");
+        let mut event = NewEvent {
+            title: "Reunión".into(),
+            start: day.and_hms_opt(9, 0, 0).expect("hora"),
+            end: day.and_hms_opt(10, 0, 0).expect("hora"),
+            all_day: false,
+            location: "Bilbao".into(),
+            recurrence: Some(Recurrence { frequency: Frequency::Weekly, interval: 1, weekdays: Vec::new(), until: None }),
+        };
+        let sent = bodies_after(|client| client.create_event("ana@gmail.com", &event, chrono_tz::Tz::Europe__Madrid).expect("crear"));
+        assert_eq!(sent[0].0, "/calendars/ana%40gmail.com/events");
+        assert_eq!(
+            sent[0].1,
+            json!({"summary": "Reunión", "location": "Bilbao", "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO"],
+                "start": {"dateTime": "2026-07-06T09:00:00", "timeZone": "Europe/Madrid"},
+                "end": {"dateTime": "2026-07-06T10:00:00", "timeZone": "Europe/Madrid"}})
+        );
+        event.all_day = true;
+        event.recurrence = None;
+        assert_eq!(new_event_json(&event, chrono_tz::Tz::Europe__Madrid)["start"], json!({"date": "2026-07-06"}));
     }
 
     #[test]
