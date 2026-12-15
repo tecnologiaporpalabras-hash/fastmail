@@ -1,0 +1,37 @@
+[package]
+name = "windows-reactor"
+version = "0.100.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Windows UI library"
+repository = "https://github.com/microsoft/windows-rs"
+categories = ["os::windows-apis"]
+readme = "readme.md"
+
+[features]
+default = []
+test = []
+canvas = ["dep:windows-canvas"]
+
+[dependencies]
+rustc-hash = "2"
+windows-core = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false }
+windows-numerics = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false }
+windows-collections = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false, features = ["std"] }
+windows-future = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false }
+windows-reference = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false, features = ["std"] }
+windows-threading = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false }
+windows-time = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false }
+windows-composition = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false, features = ["reactor"] }
+
+[dependencies.windows-canvas]
+git = "https://github.com/microsoft/windows-rs"
+rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6"
+default-features = false
+optional = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = []
+features = ["canvas"]

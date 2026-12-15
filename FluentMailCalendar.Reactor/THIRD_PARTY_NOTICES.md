@@ -14,6 +14,12 @@ condiciones de ningún tipo.
 Cambios respecto al original: traducido de TypeScript a Rust; las categorías son las de esta app;
 se han quitado prefijos que en correo de empresa suelen ser personas o clientes reales.
 
+## windows-reactor
+
+`vendor/windows-reactor` es una copia de [windows-reactor](https://github.com/microsoft/windows-rs),
+revisión `d09233f`, de Microsoft Corporation, con licencia MIT o Apache 2.0 (los textos están en esa
+carpeta). Cambios respecto al original: los que explica `vendor/windows-reactor/PULSE-MAIL.md`.
+
 ## SQLite y rusqlite
 
 `rusqlite` (MIT) con SQLite incluido (`bundled`). SQLite es de dominio público.

@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "fluent-mail-calendar-reactor"
-version = "0.2.39"
+version = "0.2.40"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2250,7 +2250,6 @@ dependencies = [
 [[package]]
 name = "windows-reactor"
 version = "0.100.0"
-source = "git+https://github.com/microsoft/windows-rs?rev=d09233f534aa11b696d75a608f1faff9b8fbb7f6#d09233f534aa11b696d75a608f1faff9b8fbb7f6"
 dependencies = [
  "rustc-hash",
  "windows-collections",

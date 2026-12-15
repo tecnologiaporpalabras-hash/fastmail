@@ -1129,7 +1129,9 @@ pub fn news_card() -> Element {
     card(vstack((text_block("Novedades").semibold(), text_block(NEWS_TEXT).foreground(ThemeRef::SecondaryText).wrap())).spacing(6.0)).into()
 }
 
-const NEWS_TEXT: &str = "0.2.39\n\
+const NEWS_TEXT: &str = "0.2.40\n\
+· Al buscar, filtrar o eliminar, la lista ya no descoloca ni esconde correos.\n\n\
+0.2.39\n\
 · Diseño en tarjetas, con fondos a elegir y la visibilidad que prefieras (Configuración › Apariencia).\n\
 · La cinta está siempre a la vista, con iconos de color, y se adapta al ancho: lo que no cabe pasa al botón ···. La flecha del final deja solo las pestañas.\n\
 · La ventana puede ser mucho más estrecha: las carpetas se abren por encima y el correo ocupa todo el sitio.\n\

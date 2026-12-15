@@ -1,6 +1,6 @@
 [package]
 name = "fluent-mail-calendar-reactor"
-version = "0.2.39"
+version = "0.2.40"
 edition = "2024"
 publish = false
 
@@ -31,6 +31,11 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 
 [build-dependencies]
 windows-reactor-setup = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6" }
+
+# Copia de la misma revision con un arreglo: al quitar una fila, la lista perdia la cuenta de otra y
+# las siguientes salian descolocadas (vendor/windows-reactor/PULSE-MAIL.md).
+[patch."https://github.com/microsoft/windows-rs"]
+windows-reactor = { path = "vendor/windows-reactor" }
 
 [profile.release]
 lto = "thin"
