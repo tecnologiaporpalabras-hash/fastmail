@@ -9,7 +9,7 @@ use std::time::Duration;
 use imap::types::{Flag, NameAttribute, StatusAttribute, UnsolicitedResponse};
 use mail_parser::{Address, MessageParser, MimeHeaders};
 
-use super::{Conversation, MessagePage, QueuedMoveError, ServerSearchPage, password_for, relocated_message};
+use super::{Conversation, MessagePage, OlderChanges, QueuedMoveError, ServerSearchPage, password_for, relocated_message};
 use crate::services::threading::header_ids;
 use crate::model::{AttachmentInfo, FolderRole, MailAccount, MailFolder, MailMessage, MessageBody};
 use crate::services::mail_search::{MailSearch, SearchField};
@@ -833,6 +833,41 @@ fn refresh_page_on<S: Read + Write>(
     Ok(MessagePage { messages, total })
 }
 
+pub fn refresh_older(account: &MailAccount, folder_id: &str, older: &[MailMessage]) -> Result<OlderChanges, String> {
+    with_session(account, |session| refresh_older_on(session, folder_id, older))
+}
+
+fn refresh_older_on<S: Read + Write>(
+    session: &mut imap::Session<S>,
+    folder_id: &str,
+    older: &[MailMessage],
+) -> imap::error::Result<OlderChanges> {
+    /// Para no mandar una orden de longitud ilimitada.
+    const UIDS_PER_REQUEST: usize = 500;
+    let mut changes = OlderChanges::default();
+    let validity = session.examine(folder_id)?.uid_validity;
+    let known: Vec<(u32, &MailMessage)> = older
+        .iter()
+        .filter(|message| validity.is_some() && message.imap_uid_validity == validity)
+        .filter_map(|message| Some((message.remote_id.parse().ok()?, message)))
+        .collect();
+    for part in known.chunks(UIDS_PER_REQUEST) {
+        let uids = part.iter().map(|(uid, _)| uid.to_string()).collect::<Vec<_>>().join(",");
+        let fetched = session.uid_fetch(uids, "(UID FLAGS)")?;
+        let flags: HashMap<u32, bool> = fetched.iter()
+            .filter_map(|item| Some((item.uid?, !item.flags().iter().any(|flag| matches!(flag, Flag::Seen)))))
+            .collect();
+        for (uid, message) in part {
+            match flags.get(uid) {
+                Some(unread) if *unread != message.unread => changes.unread.push((message.id.clone(), *unread)),
+                Some(_) => {}
+                None => changes.gone.push(message.id.clone()),
+            }
+        }
+    }
+    Ok(changes)
+}
+
 pub(super) fn message_from_headers(id: String, remote_id: &str, folder_id: &str, header: &[u8], unread: bool) -> MailMessage {
     let mut message = MailMessage {
         id,
@@ -1401,6 +1436,28 @@ mod tests {
         let commands = handle.join().unwrap();
         assert!(commands.iter().any(|command| command == "FETCH 1:2 (UID FLAGS)"));
         assert!(commands.iter().any(|command| command.starts_with("UID FETCH 49 ")));
+    }
+
+    #[test]
+    fn older_messages_learn_what_was_read_or_removed_elsewhere() {
+        let (mut session, handle) = scripted_server(|tag, command| {
+            if command.starts_with("EXAMINE") {
+                format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 7] versión\r\n{tag} OK [READ-ONLY] hecho\r\n")
+            } else if command.starts_with("UID FETCH") {
+                format!("* 1 FETCH (UID 3 FLAGS (\\Seen))\r\n* 2 FETCH (UID 5 FLAGS ())\r\n{tag} OK hecho\r\n")
+            } else {
+                ok(tag)
+            }
+        });
+        let message = |uid: &str, validity: u32| MailMessage {
+            id: format!("m{uid}-{validity}"), remote_id: uid.into(), imap_uid_validity: Some(validity), unread: true, ..Default::default()
+        };
+        let older = [message("3", 7), message("4", 7), message("5", 7), message("6", 1)];
+        let changes = refresh_older_on(&mut session, "INBOX", &older).unwrap();
+        // Los de otra numeracion del buzon no se tocan.
+        assert_eq!(changes, OlderChanges { unread: vec![("m3-7".into(), false)], gone: vec!["m4-7".into()] });
+        drop(session);
+        assert!(handle.join().unwrap().iter().any(|command| command == "UID FETCH 3,4,5 (UID FLAGS)"));
     }
 
     #[test]

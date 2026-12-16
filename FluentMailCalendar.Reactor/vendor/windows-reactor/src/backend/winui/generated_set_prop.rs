@@ -44,6 +44,10 @@ pub fn dispatch(handle: &Handle, prop: Prop, value: &PropValue) -> Result<bool> 
             | Handle::ToggleButton(_),
         ) => {
             let tb = string_as_textblock(v.as_str())?;
+            // Pulse Mail: sin esto, el texto de un dialogo se corta al llegar al borde.
+            if matches!(handle, Handle::ContentDialog(_)) {
+                tb.SetTextWrapping(TextWrapping::Wrap)?;
+            }
             handle
                 .cast_inner::<bindings::IContentControl>()?
                 .SetContent(&tb)?;

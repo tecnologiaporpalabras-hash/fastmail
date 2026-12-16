@@ -5,6 +5,7 @@ use crate::fluent::icons;
 use crate::intelligence::DigestSource;
 use crate::model::{FolderRole, MailAccount, MailMessage};
 use crate::services::{folder_with_role, format_list_date, one_line, sender_display_name};
+use crate::store::digest::Metric;
 use crate::store::{self, AppState, digest};
 
 const CARD_RADIUS: f64 = 8.0;
@@ -19,6 +20,7 @@ const BLUE_WASH: Color = Color { a: 20, r: 0x4F, g: 0x9C, b: 0xF5 };
 pub fn pane(state: &AppState) -> Element {
     let now = Local::now();
     let mut replies = 0;
+    let mut pending = 0;
     let accounts = state
         .settings
         .accounts
@@ -26,13 +28,14 @@ pub fn pane(state: &AppState) -> Element {
         .map(|account| {
             let overview = digest::account_digest(state, &account.id, now.timestamp());
             replies += overview.replies;
+            pending += Metric::ALL.iter().map(|metric| overview.count(*metric)).sum::<usize>();
             account_card(state, account, overview, now)
         })
         .collect::<Vec<_>>();
 
     scroll_viewer(
         vstack((
-            header(state, replies, now),
+            header(state, replies, pending, now),
             source_card(state),
             vstack(accounts).spacing(16.0).with_key("cuentas-resumen"),
         ))
@@ -43,13 +46,19 @@ pub fn pane(state: &AppState) -> Element {
     .into()
 }
 
-fn header(state: &AppState, replies: usize, now: DateTime<Local>) -> Grid {
+fn header(state: &AppState, replies: usize, total: usize, now: DateTime<Local>) -> Grid {
+    // La hora de la cuenta que lleva mas tiempo sin sincronizar: lo demas es al menos igual de reciente.
     let updated = state
-        .digest
-        .updated
+        .mail
+        .values()
+        .filter_map(|mail| mail.synced_at)
+        .min()
         .map(|stamp| format!("Actualizado · {}", format_list_date(stamp, now)));
+    let syncing = state.mail.values().any(|mail| mail.syncing);
     let update_label = if state.digest.running {
         "Generando resumen…".into()
+    } else if syncing {
+        "Actualizando el correo…".into()
     } else {
         updated.unwrap_or_else(|| "Bandejas de entrada".into())
     };
@@ -77,11 +86,22 @@ fn header(state: &AppState, replies: usize, now: DateTime<Local>) -> Grid {
         ))
         .spacing(6.0),
         border(crate::fluent::icon_tool(icons::REFRESH, "Actualizar resumen")
-            .enabled(!state.digest.running).on_click(digest::refresh_now).build())
+            .enabled(!state.digest.running && !syncing).on_click(digest::refresh_now).build())
+        .vertical_alignment(VerticalAlignment::Top)
+        .grid_column(2),
+        hstack((
+            if state.digest.undo.is_some() {
+                button("Deshacer").subtle().on_click(digest::undo_clear).into()
+            } else {
+                Element::Empty
+            },
+            button("Dejar todo a cero").enabled(total > 0).on_click(|| digest::request_clear(None)),
+        ))
+        .spacing(4.0)
         .vertical_alignment(VerticalAlignment::Top)
         .grid_column(1),
     ))
-    .columns([GridLength::Star(1.0), GridLength::Auto])
+    .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
     .column_spacing(8.0)
     .padding(Thickness::xy(4.0, 4.0))
     .with_key("cabecera-resumen")
@@ -180,11 +200,13 @@ fn account_card(
         .corner_radius(CONTROL_RADIUS)
         .border_brush(Color { a: 72, ..account_mark })
         .border_thickness(Thickness { left: 3.0, ..Thickness::default() });
+    let open = state.digest.open.as_ref().filter(|(id, _)| *id == account.id).map(|(_, metric)| *metric);
+    let tile = |metric: Metric| metric_tile(account, metric, overview.count(metric), open == Some(metric));
     let stats = grid((
-        metric(overview.recent, "Últimas 24 h", icons::CALENDAR, false),
-        metric(overview.unread, "Sin leer", icons::MAIL, false).grid_column(1),
-        metric(overview.replies, "Por responder", icons::REPLY, true).grid_column(2),
-        metric(overview.review, "Por revisar", icons::SELECT, false).grid_column(3),
+        tile(Metric::Recent),
+        tile(Metric::Unread).grid_column(1),
+        tile(Metric::Replies).grid_column(2),
+        tile(Metric::Review).grid_column(3),
     ))
     .columns([GridLength::Star(1.0); 4])
     .column_spacing(6.0);
@@ -198,7 +220,9 @@ fn account_card(
         .take(if expanded { usize::MAX } else { FEATURED_MESSAGES })
         .map(|(group, message)| message_row(account, message, group, now, activity.for_message(message)))
         .collect::<Vec<_>>();
-    let messages: Element = if items.is_empty() {
+    let messages: Element = if let Some(metric) = open {
+        metric_list(state, account, metric, now)
+    } else if items.is_empty() {
         detail("No hay correos recientes ni pendientes entre los mensajes descargados.")
             .margin(Thickness::xy(2.0, 4.0)).into()
     } else {
@@ -207,7 +231,7 @@ fn account_card(
             vstack(items).spacing(2.0),
         )).spacing(4.0).into()
     };
-    let more: Element = if remaining > 0 {
+    let more: Element = if remaining > 0 && open.is_none() {
         let account_id = account.id.clone();
         let action = if expanded {
             "Ver menos".to_string()
@@ -240,9 +264,14 @@ fn account_card(
                 .into()
         });
     let footer = hstack((inbox, more)).spacing(6.0);
+    let problem: Element = match state.mail.get(&account.id).and_then(|mail| mail.error.as_ref()) {
+        Some(error) => InfoBar::new("Sin actualizar").message(error.clone()).warning().is_closable(false).into(),
+        None => Element::Empty,
+    };
     surface(
         vstack((
             account_header,
+            border(problem).with_key("error-cuenta"),
             stats,
             border(generated_note(state, account)).with_key("resultado-modelo"),
             border(messages).with_key("mensajes-cuenta"),
@@ -301,7 +330,7 @@ fn message_row(
 ) -> Element {
     let (icon, priority) = match group {
         "Por responder" => (icons::REPLY, true),
-        "Últimas 24 h" => (icons::MAIL, false),
+        "Últimas 24 h" | "Sin leer" => (icons::MAIL, false),
         _ => (icons::INFO, false),
     };
     let subject = one_line(&message.subject, 84);
@@ -382,15 +411,123 @@ fn detail(text: impl Into<String>) -> TextBlock {
     caption(text).foreground(ThemeRef::SecondaryText).wrap()
 }
 
-fn metric(value: usize, label: &'static str, icon: &str, highlight: bool) -> Border {
-    let priority = highlight && value > 0;
+/// Un contador que se pulsa para ver sus correos.
+fn metric_tile(account: &MailAccount, metric: Metric, value: usize, open: bool) -> Grid {
+    let priority = metric == Metric::Replies && value > 0;
+    let icon = metric_icon(metric);
     let count = subtitle(value.to_string()).foreground(if priority { ThemeRef::AccentText } else { ThemeRef::PrimaryText });
     let mark = crate::glyph(icon, 14.0)
-        .foreground(if priority { ThemeRef::AccentText } else { ThemeRef::SecondaryText });
-    border(vstack((mark, count, detail(label))).spacing(2.0))
-        .background(if priority { BrushBinding::from(BLUE_WASH) } else { ThemeRef::ControlFillSecondary.into() })
-        .border_brush(ThemeRef::CardStroke)
-        .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(CONTROL_RADIUS)
-        .padding(Thickness::uniform(8.0))
+        .foreground(if priority || open { ThemeRef::AccentText } else { ThemeRef::SecondaryText });
+    let name = format!("{}: {value}. {} · {}", metric.label(), if open { "Ocultar los correos" } else { "Ver los correos" }, account.label());
+    let id = account.id.clone();
+    let key = format!("contador:{metric:?}:{open}:{priority}");
+    grid((
+        border(vstack((mark, count, detail(metric.label()))).spacing(2.0))
+            .background(if priority { BrushBinding::from(BLUE_WASH) } else { ThemeRef::ControlFillSecondary.into() })
+            .border_brush(if open { ThemeRef::Accent } else { ThemeRef::CardStroke })
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(CONTROL_RADIUS)
+            .padding(Thickness::uniform(8.0)),
+        button("")
+            .subtle()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .automation_name(name.clone())
+            .tooltip(name)
+            .on_click(move || digest::toggle_metric(&id, metric)),
+    ))
+    .with_key(key)
+}
+
+fn metric_icon(metric: Metric) -> &'static str {
+    match metric {
+        Metric::Recent => icons::CALENDAR,
+        Metric::Unread => icons::MAIL,
+        Metric::Replies => icons::REPLY,
+        Metric::Review => icons::SELECT,
+    }
+}
+
+/// Los correos de un contador, con lo necesario para irlos quitando o dejarlo a cero.
+fn metric_list(state: &AppState, account: &MailAccount, metric: Metric, now: DateTime<Local>) -> Element {
+    let messages = digest::metric_messages(state, &account.id, metric, now.timestamp());
+    let total = messages.len();
+    let heading = body_strong(format!("{} · {total}", metric.label()))
+        .heading_level(AutomationHeadingLevel::Level3)
+        .vertical_alignment(VerticalAlignment::Center);
+    if total == 0 {
+        return vstack((heading, detail("Nada pendiente aquí."))).spacing(4.0).into();
+    }
+    let activity = store::activity::ActivityIndex::new(state, &account.id);
+    let (remove, all) = if metric == Metric::Unread {
+        ("Marcar como leído", "Marcar todos como leídos")
+    } else {
+        ("Quitar del resumen", "Dejar a cero")
+    };
+    let rows: Vec<Element> = messages
+        .iter()
+        .take(state.digest.shown)
+        .map(|message| {
+            let (id, message_id) = (account.id.clone(), message.id.clone());
+            grid((
+                message_row(account, message, metric.label(), now, activity.for_message(message)),
+                border(crate::fluent::icon_tool("\u{E73E}", remove).on_click(move || digest::dismiss(&id, &message_id, metric)).build())
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1),
+            ))
+            .columns([GridLength::Star(1.0), GridLength::Auto])
+            .with_key(format!("pendiente:{}", message.id))
+            .into()
+        })
+        .collect();
+    let more: Element = if total > state.digest.shown {
+        button(format!("Ver más ({})", total - state.digest.shown)).subtle().on_click(digest::show_more).into()
+    } else {
+        Element::Empty
+    };
+    let scope = Some((account.id.clone(), metric));
+    vstack((
+        grid((
+            heading,
+            button(all).on_click(move || digest::request_clear(scope.clone())).grid_column(1),
+        ))
+        .columns([GridLength::Star(1.0), GridLength::Auto]),
+        vstack(rows).spacing(2.0),
+        more,
+    ))
+    .spacing(6.0)
+    .into()
+}
+
+pub fn clear_dialog(state: &AppState) -> Element {
+    let now = Local::now().timestamp();
+    let scope = state.digest.confirm.as_ref();
+    let accounts: Vec<&MailAccount> = state
+        .settings
+        .accounts
+        .iter()
+        .filter(|account| scope.is_some_and(|scope| scope.as_ref().is_none_or(|(id, _)| *id == account.id)))
+        .collect();
+    let mut unread = 0;
+    let mut pending_download = false;
+    for account in &accounts {
+        let here = digest::metric_messages(state, &account.id, Metric::Unread, now).len();
+        let there = state.mail.get(&account.id).and_then(|mail| folder_with_role(&mail.folders, FolderRole::Inbox)).map_or(0, |folder| folder.unread);
+        unread += here;
+        pending_download |= there as usize > here;
+    }
+    let what = match unread {
+        0 => "No hay correos sin leer".to_string(),
+        1 => "Se marcará 1 correo como leído, también en el servidor".to_string(),
+        count => format!("Se marcarán {count} correos como leídos, también en el servidor"),
+    };
+    let rest = if scope.is_some_and(Option::is_none) { ", y los demás contadores de todas las cuentas empezarán de cero" } else { "" };
+    let older = if pending_download { " Los correos antiguos que aún no se han descargado seguirán sin leer." } else { "" };
+    ContentDialog::new(if scope.is_some_and(Option::is_none) { "¿Dejar el resumen a cero?" } else { "¿Marcar todos como leídos?" })
+        .content(format!("{what}{rest}. No se borra ni se mueve ningún correo.{older}"))
+        .primary_button_text(if scope.is_some_and(Option::is_none) { "Dejar a cero" } else { "Marcar como leídos" })
+        .close_button_text("Cancelar")
+        .is_open(scope.is_some())
+        .on_closed(|result: ContentDialogResult| digest::close_clear_dialog(matches!(result, ContentDialogResult::Primary)))
+        .into()
 }

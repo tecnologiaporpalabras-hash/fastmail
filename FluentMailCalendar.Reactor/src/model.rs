@@ -711,6 +711,18 @@ pub struct UserSettings {
     pub smart_inbox: crate::intelligence::smart_inbox::views::SmartInboxSettings,
     /// Calendarios ocultos y conjuntos de calendarios.
     pub calendar: CalendarSettings,
+    /// Lo que ya se ha quitado del resumen de correo, por id de cuenta.
+    pub digest: std::collections::BTreeMap<String, DigestMarks>,
+}
+
+/// Hasta que fecha se ha vaciado cada contador del resumen, y los correos quitados uno a uno.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DigestMarks {
+    pub recent_until: i64,
+    pub replies_until: i64,
+    pub review_until: i64,
+    pub done: Vec<String>,
 }
 
 /// Colores para distinguir las cuentas, los mismos tonos que usa Outlook.
@@ -763,6 +775,7 @@ impl Default for UserSettings {
             ai: crate::intelligence::AiSettings::default(),
             smart_inbox: Default::default(),
             calendar: CalendarSettings::default(),
+            digest: Default::default(),
         }
     }
 }

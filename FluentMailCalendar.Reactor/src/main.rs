@@ -453,6 +453,7 @@ fn mail_dialogs(state: &AppState) -> Element {
         send_dialog(state, false),
         chrome::help_dialog(state),
         chrome::pending_move_dialog(state),
+        digest_view::clear_dialog(state),
         smart_views::archive_rule_dialog(state),
     ])
 }
@@ -3989,6 +3990,15 @@ mod tests {
         calendar_access.page = AppPage::Calendar;
         calendar_access.cal.needs_access.push("a".to_string());
         chrome_states.push(calendar_access);
+        for metric in store::digest::Metric::ALL {
+            let mut summary = state_with_mail();
+            summary.selected_message_id = None;
+            summary.digest.open = Some(("a".to_string(), metric));
+            summary.digest.shown = store::digest::LIST_PAGE;
+            summary.digest.confirm = Some(Some(("a".to_string(), metric)));
+            summary.digest.undo = Some(Default::default());
+            chrome_states.push(summary);
+        }
         let _ = MessageBody::default();
 
         let mut organized = state_with_mail();

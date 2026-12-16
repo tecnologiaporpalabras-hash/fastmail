@@ -179,6 +179,10 @@ pub fn fetch_delta(
     Client::for_account(account)?.fetch_delta(folder, cursor, cached)
 }
 
+pub fn refresh_older(account: &MailAccount, folder: &MailFolder, older: &[MailMessage]) -> Result<super::OlderChanges, String> {
+    Client::for_account(account)?.refresh_older(folder, older)
+}
+
 pub fn download_attachment(
     account: &MailAccount,
     message: &MailMessage,
@@ -1128,6 +1132,27 @@ impl Client {
         Err("Microsoft Graph devolvió demasiadas páginas de cambios.".into())
     }
 
+    /// De los antiguos sin leer, cuales lo siguen estando. Se piden solo los ids.
+    fn refresh_older(&self, folder: &MailFolder, older: &[MailMessage]) -> Result<super::OlderChanges, String> {
+        let stale: Vec<&MailMessage> = older.iter().filter(|message| message.unread && message.date_epoch > 0).collect();
+        let dates = || stale.iter().map(|message| message.date_epoch);
+        let (Some(first), Some(last)) = (dates().min(), dates().max()) else {
+            return Ok(Default::default());
+        };
+        let day = |epoch: i64| DateTime::from_timestamp(epoch, 0).map(|date| date.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .ok_or("Fecha inválida para sincronizar.");
+        let filter = format!("receivedDateTime ge {} and receivedDateTime lt {} and isRead eq false", day(first)?, day(last + 1)?);
+        let unread: HashSet<String> = self
+            .get_paged(&format!("/me/mailFolders/{}/messages?$top=500&$select=id&$filter={}", encode(&folder.id), encode(&filter)))?
+            .iter()
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect();
+        Ok(super::OlderChanges {
+            unread: stale.iter().filter(|message| !unread.contains(&message.remote_id)).map(|message| (message.id.clone(), false)).collect(),
+            gone: Vec::new(),
+        })
+    }
+
     fn delta_link(&self, link: &str) -> Result<String, String> {
         let base: ureq::http::Uri = self.base.parse().map_err(|_| "Dirección de Microsoft Graph inválida.")?;
         let uri: ureq::http::Uri = link.parse().map_err(|_| "Enlace de sincronización inválido.")?;
@@ -2070,6 +2095,18 @@ pub(crate) mod tests {
         let expired = GraphCursor { link: format!("{base}/me/mailFolders/inbox/messages/delta?$deltatoken=expired"), ..cursor };
         assert!(client.fetch_delta(&folder, &expired, &[]).unwrap().is_none());
         assert_eq!(log.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn older_unread_mail_read_elsewhere_is_noticed() {
+        let (base, log) = fake_graph(|_| (200, json!({"value": [{"id": "b"}]}).to_string()));
+        let client = Client::new(&base, "t");
+        let folder = MailFolder { id: "inbox".into(), role: FolderRole::Inbox, ..Default::default() };
+        let message = |id: &str, unread: bool| MailMessage { id: id.into(), remote_id: id.into(), unread, date_epoch: 1_700_000_000, ..Default::default() };
+        let changes = client.refresh_older(&folder, &[message("a", true), message("b", true), message("c", false)]).unwrap();
+        assert_eq!((changes.unread, changes.gone), (vec![("a".to_string(), false)], Vec::new()));
+        assert_eq!(client.refresh_older(&folder, &[message("c", false)]).unwrap(), Default::default());
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     #[test]

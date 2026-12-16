@@ -61,7 +61,9 @@ de Windows; sin esa opción se olvidan al cerrar la app.
   **Interesantes**, **Otros** y **Todos**, también en la bandeja unificada. Con el índice local
   activo, Pulse Mail usa la similitud con tus ejemplos guardados por cuenta.
 - **Resumen de correo:** al abrir, muestra por cuenta los correos de las últimas 24 horas, los no
-  leídos y los pendientes detectados. Con el lector vacío se actualiza tras 30 minutos. En
+  leídos y los pendientes detectados. Cada contador se pulsa para ver sus correos, quitarlos uno a uno
+  o dejarlo a cero; vaciar **Sin leer** los marca como leídos también en el servidor y antes pregunta. Se
+  actualiza con cada sincronización; el texto de un modelo, cada 30 minutos con el lector vacío. En
   **Fuente del resumen** puedes usar la Bandeja inteligente, un modelo generativo local o el
   proveedor de Intelligence. Las cuentas confidenciales usan el modelo local.
 - **Autoarchivo:** en **Remitente → Autoarchivar próximos correos…**, autoriza a un remitente

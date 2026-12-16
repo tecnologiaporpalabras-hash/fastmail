@@ -108,6 +108,12 @@ que no puede borrar para siempre: lo hace Gmail a los 30 días de estar en la pa
 - **Runtime por arquitectura.** Al compilar x64 y ARM64 en el mismo equipo, `build.rs` comprueba
   las DLL que prepara Reactor y corrige la mezcla de arquitecturas si la caché contiene la otra variante.
   El script MSIX comprueba además la arquitectura del ejecutable, WinUI y WebView2.
+- **Resumen de correo:** los contadores se calculan en cada render (`store/digest.rs`). «Por revisar» exige que el
+  correo siga sin leer y «Por responder», sin respuesta; si no, solo crecerían. Vaciar guarda en `settings.digest` la
+  fecha del correo más reciente que se tiene, no la hora: uno recibido pero sin descargar debe contar al aparecer.
+- **Correos antiguos:** la sincronización normal trae lo reciente (`PAGE_SIZE` en IMAP y Gmail, `floor_epoch` en el
+  delta de Graph). `connectors::refresh_older` repasa después los ya descargados de la bandeja: marcas y borrados
+  en IMAP; en Graph y Gmail, solo cuáles siguen sin leer.
 - **Calendario:** se pide la cuadrícula del mes entero (6 semanas) más las dos semanas siguientes al día elegido
   (`planner::load_range`), o el año entero en la vista de año; moverse dentro no vuelve a la red. Los eventos de
   todo el día llegan como fecha sin zona y se guardan como medianoche local, para que no cambien de día.

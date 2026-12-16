@@ -67,6 +67,10 @@ pub fn fetch_page(account: &MailAccount, folder: &MailFolder, offset: u32, limit
     Client::for_account(account)?.fetch_page(folder, offset as usize, limit as usize)
 }
 
+pub fn refresh_older(account: &MailAccount, folder: &MailFolder, older: &[MailMessage]) -> Result<super::OlderChanges, String> {
+    Client::for_account(account)?.refresh_older(folder, older)
+}
+
 pub fn fetch_body(account: &MailAccount, message: &MailMessage) -> Result<MessageBody, String> {
     Ok(imap::parse_body(&fetch_raw(account, message)?))
 }
@@ -626,6 +630,28 @@ impl Client {
         Ok(folders)
     }
 
+    /// De los antiguos sin leer, cuales lo siguen estando. Se piden solo los ids.
+    fn refresh_older(&self, folder: &MailFolder, older: &[MailMessage]) -> Result<super::OlderChanges, String> {
+        let mut stale: Vec<&MailMessage> = older.iter().filter(|message| message.unread).collect();
+        let mut page_token = String::new();
+        // Van de mas reciente a mas antiguo: basta con llegar hasta haberlos encontrado todos.
+        while !stale.is_empty() {
+            let mut path = format!("/messages?maxResults={MAX_PAGE_SIZE}&labelIds={}&labelIds=UNREAD", encode(&folder.id));
+            if !page_token.is_empty() {
+                path.push_str(&format!("&pageToken={}", encode(&page_token)));
+            }
+            let page = self.get(&path)?;
+            for item in page["messages"].as_array().into_iter().flatten() {
+                stale.retain(|message| item["id"].as_str() != Some(&message.remote_id));
+            }
+            match page["nextPageToken"].as_str().filter(|next| !next.is_empty() && *next != page_token) {
+                Some(next) => page_token = next.to_string(),
+                None => break,
+            }
+        }
+        Ok(super::OlderChanges { unread: stale.iter().map(|message| (message.id.clone(), false)).collect(), gone: Vec::new() })
+    }
+
     fn fetch_page(&self, folder: &MailFolder, offset: usize, limit: usize) -> Result<MessagePage, String> {
         let selector = match folder.id.as_str() {
             ARCHIVE_ID => format!("q={}", encode(ARCHIVE_QUERY)),
@@ -1092,6 +1118,19 @@ mod tests {
         assert_eq!(sent[0].0, "/messages/send");
         let encoded = sent[0].1["raw"].as_str().expect("raw");
         assert!(!encoded.contains(['+', '/', '=']), "base64url sin relleno");
+    }
+
+    #[test]
+    fn older_unread_mail_read_elsewhere_is_noticed() {
+        let (base, _) = fake_graph(|request| {
+            let second = request.path.contains("pageToken=p2");
+            let body = if second { json!({"messages": [{"id": "c"}]}) } else { json!({"messages": [{"id": "a"}], "nextPageToken": "p2"}) };
+            (200, body.to_string())
+        });
+        let message = |id: &str| MailMessage { id: id.into(), remote_id: id.into(), unread: true, ..Default::default() };
+        let folder = MailFolder { id: "INBOX".into(), ..Default::default() };
+        let changes = Client::new(&base, "t").refresh_older(&folder, &[message("a"), message("b"), message("c")]).expect("cambios");
+        assert_eq!(changes.unread, vec![("b".to_string(), false)]);
     }
 
     #[test]

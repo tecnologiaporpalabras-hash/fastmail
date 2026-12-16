@@ -1129,7 +1129,12 @@ pub fn news_card() -> Element {
     card(vstack((text_block("Novedades").semibold(), text_block(NEWS_TEXT).foreground(ThemeRef::SecondaryText).wrap())).spacing(6.0)).into()
 }
 
-const NEWS_TEXT: &str = "0.2.41\n\
+const NEWS_TEXT: &str = "0.2.42\n\
+· Resumen de correo: pulsa Últimas 24 h, Sin leer, Por responder o Por revisar para ver sus correos, quitarlos uno a uno o dejar el contador a cero. «Dejar todo a cero» vacía los de todas las cuentas.\n\
+· Los contadores ya bajan solos: un correo leído deja de estar por revisar y uno respondido, por responder. Actualizar sincroniza todas las cuentas y se ve la hora de la última vez.\n\
+· Los correos antiguos que lees o borras desde el móvil u otro programa también se ponen al día aquí.\n\
+· El texto de los avisos largos ya no se corta.\n\n\
+0.2.41\n\
 · El calendario ya no es solo de Microsoft: también se ve el de Google (Pulse Mail te pedirá permiso una vez) y, por CalDAV, el de iCloud, Fastmail, Yahoo, GMX, Zoho, Nextcloud o tu propio servidor.\n\
 · Cada cuenta elige de dónde trae el calendario y dónde guarda las tareas: su proveedor, un servidor CalDAV o este equipo (Configuración › Cuentas › Calendario y tareas).\n\n\
 0.2.40\n\

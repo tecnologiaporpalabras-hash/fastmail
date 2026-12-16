@@ -28,6 +28,16 @@ pub struct MessagePage {
     pub total: u32,
 }
 
+/// Lo que ha cambiado en el servidor en correos que la sincronizacion normal, que solo mira los mas
+/// recientes, no vuelve a pedir.
+#[derive(Debug, Default, PartialEq)]
+pub struct OlderChanges {
+    /// Id y si sigue sin leer.
+    pub unread: Vec<(String, bool)>,
+    /// Ya no estan en la carpeta.
+    pub gone: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct ServerSearchPage {
     pub messages: Vec<MailMessage>,
@@ -223,6 +233,17 @@ pub fn refresh_imap(
     cached: &[MailMessage],
 ) -> Result<MessagePage, String> {
     explain(account, imap::refresh_page(account, &folder.id, limit, cached))
+}
+
+/// Pone al dia los correos antiguos ya descargados de una carpeta. `older` son los que la primera
+/// pagina no trae.
+pub fn refresh_older(account: &MailAccount, folder: &MailFolder, older: &[MailMessage]) -> Result<OlderChanges, String> {
+    let result = match account.provider {
+        AccountProvider::ImapSmtp => imap::refresh_older(account, &folder.id, older),
+        AccountProvider::Microsoft365 => graph::refresh_older(account, folder, older),
+        AccountProvider::Gmail => gmail::refresh_older(account, folder, older),
+    };
+    explain(account, result)
 }
 
 pub fn fetch_body(account: &MailAccount, message: &MailMessage) -> Result<MessageBody, String> {

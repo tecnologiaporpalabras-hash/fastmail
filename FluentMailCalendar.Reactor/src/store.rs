@@ -81,6 +81,8 @@ pub struct AccountMail {
     pub pending_moves: Vec<storage::mail_db::moves::PendingMove>,
     pub syncing: bool,
     pub synced_once: bool,
+    /// Cuando termino bien la ultima sincronizacion.
+    pub synced_at: Option<i64>,
     pub loading_more: bool,
     /// Los datos de la cuenta cambiaron durante una sincronizacion: hay que repetirla al acabar.
     pub resync_pending: bool,
@@ -925,6 +927,22 @@ impl AppState {
         }
     }
 
+    /// Los contadores de la carpeta ya vienen del servidor: aqui solo cambian los correos.
+    fn apply_older(&mut self, account_id: &str, changes: connectors::OlderChanges) {
+        let Some(mail) = self.mail.get_mut(account_id) else { return };
+        for message in &mut mail.messages {
+            if let Some((_, unread)) = changes.unread.iter().find(|(id, _)| *id == message.id) {
+                message.unread = *unread;
+            }
+        }
+        mail.messages.retain(|message| message.pending_folder_id.is_some() || !changes.gone.contains(&message.id));
+        if self.selected_account_id == account_id
+            && self.selected_message_id.as_ref().is_some_and(|id| changes.gone.contains(id))
+        {
+            self.selected_message_id = None;
+        }
+    }
+
     /// Tras guardar una cuenta, dice en el formulario si de verdad se ha podido conectar.
     fn report_first_sync(&mut self, account_id: &str, result: &Result<(), String>) {
         if !self.form.awaiting_first_sync || self.form.account.id != account_id {
@@ -1291,6 +1309,9 @@ pub fn sync_account(account_id: &str) {
                 mail.syncing = false;
                 mail.synced_once = true;
                 mail.error = result.clone().err();
+                if result.is_ok() {
+                    mail.synced_at = Some(chrono::Utc::now().timestamp());
+                }
                 std::mem::take(&mut mail.resync_pending)
             });
             if !repeat {
@@ -1305,6 +1326,8 @@ pub fn sync_account(account_id: &str) {
         }
         if repeat {
             sync_account(&account.id);
+        } else {
+            digest::refresh_if_due();
         }
     });
 }
@@ -1357,6 +1380,9 @@ fn sync_account_blocking(account: &MailAccount) -> Result<(), String> {
     {
         fetch_first_page(account, &inbox)?;
     }
+    if let Err(error) = refresh_older_inbox(account) {
+        storage::log_fault("older-mail", &error);
+    }
     let sent = read(|state| {
         if !state.settings.smart_inbox.enabled || account.provider == AccountProvider::Gmail {
             return None;
@@ -1373,6 +1399,30 @@ fn sync_account_blocking(account: &MailAccount) -> Result<(), String> {
         if let Err(error) = fetch_first_page(account, &destination) {
             storage::log_fault("move-destination-sync", &error);
         }
+    }
+    Ok(())
+}
+
+/// La primera pagina solo trae lo mas reciente: sin esto, un correo antiguo leido o borrado desde
+/// otro sitio seguiria contando aqui como pendiente.
+fn refresh_older_inbox(account: &MailAccount) -> Result<(), String> {
+    let Some((inbox, older)) = read(|state| {
+        let mail = state.mail.get(&account.id)?;
+        let inbox = services::folder_with_role(&mail.folders, FolderRole::Inbox)?.clone();
+        let mut messages: Vec<&MailMessage> = mail.messages.iter()
+            .filter(|message| message.folder_id == inbox.id && message.pending_folder_id.is_none() && !message.offline_move_placeholder)
+            .collect();
+        messages.sort_by_key(|message| std::cmp::Reverse(message.date_epoch));
+        Some((inbox, messages.into_iter().skip(PAGE_SIZE).cloned().collect::<Vec<_>>()))
+    }) else {
+        return Ok(());
+    };
+    if older.is_empty() {
+        return Ok(());
+    }
+    let changes = connectors::refresh_older(account, &inbox, &older)?;
+    if changes != connectors::OlderChanges::default() {
+        mutate(|state| state.apply_older(&account.id, changes));
     }
     Ok(())
 }
@@ -4362,6 +4412,7 @@ fn delete_account(account_id: &str) {
         state.calendar_events.retain(|event| event.account_id != account_id);
         state.cal.calendars.retain(|calendar| calendar.account_id != account_id);
         state.cal.needs_access.retain(|id| id != account_id);
+        state.settings.digest.remove(account_id);
         state.bodies.retain(|key, _| !key.starts_with(&format!("{account_id}\u{1}")));
         if state.selected_account_id == account_id {
             let next = state.settings.accounts.first().map(|account| account.id.clone()).unwrap_or_default();
