@@ -506,6 +506,7 @@ fn apply_confirmation(
     }
     let old_key = body_key(account_id, &original.id);
     let old_body = state.bodies.remove(&old_key);
+    let old_check = state.scam.remove(&old_key);
     if let Some(new) = replacement.as_ref() {
         if let Some(cached) = mail
             .messages
@@ -530,6 +531,17 @@ fn apply_confirmation(
                 .bodies
                 .entry(body_key(account_id, &new.id))
                 .or_insert(body);
+            match old_check {
+                Some(check @ super::scam::Check::Done(_)) => {
+                    state.scam.entry(body_key(account_id, &new.id)).or_insert(check);
+                }
+                // Se estaba comprobando con el ID anterior: se repite con el nuevo.
+                _ => {
+                    if super::scam::prepare(state, account_id, &new.id) {
+                        super::scam::start(account_id, &new.id);
+                    }
+                }
+            }
         }
     }
     if state.selected_account_id == account_id

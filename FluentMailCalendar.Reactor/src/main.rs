@@ -24,6 +24,7 @@ mod popout;
 mod planner;
 mod presets;
 mod quick_add;
+mod scam;
 mod services;
 mod smart_views;
 mod smart_db;
@@ -1769,6 +1770,7 @@ fn reading_pane(state: &AppState) -> Element {
             .columns([GridLength::Auto, GridLength::Star(1.0)])
             .column_spacing(12.0),
             divider(),
+            scam_bar(state, &state.selected_account_id, message),
             thread_bar(state),
             smart_views::reader_line(state),
             ai_views::insight_card(state),
@@ -2202,6 +2204,34 @@ fn content_grid(body: Element, header: Element, overlay: Element, footer: Elemen
     .background(ThemeRef::LayerFill)
 }
 
+/// Aviso de estafa sobre el correo, con sus motivos y lo que se puede hacer.
+fn scam_bar(state: &AppState, account_id: &str, message: &MailMessage) -> Element {
+    let Some(report) = state.scam_report(&store::body_key(account_id, &message.id)) else {
+        return Element::Empty;
+    };
+    let danger = report.level == scam::Level::Danger;
+    let mut lines: Vec<String> = report.reasons.iter().map(|reason| format!("• {reason}")).collect();
+    lines.push(if danger {
+        "Los enlaces y las imágenes están desactivados. No pagues ni des datos sin confirmarlo por teléfono, con un número que ya tuvieras.".to_string()
+    } else {
+        "Antes de pagar o dar datos, confírmalo por otra vía.".to_string()
+    });
+    let bar = InfoBar::new(if danger { "Este correo parece una estafa" } else { "Ten cuidado con este correo" })
+        .message(lines.join("\n"))
+        .is_closable(false);
+    let bar = if danger { bar.error() } else { bar.warning() };
+    let action = |run: fn(&str, &str)| {
+        let (account, id) = (account_id.to_string(), message.id.clone());
+        move || run(&account, &id)
+    };
+    let mut actions: Vec<Element> = Vec::new();
+    if store::scam::junk_folder(state, account_id, message).is_some() {
+        actions.push(button("Mover a No deseado").on_click(action(store::scam::move_to_junk)).into());
+    }
+    actions.push(button("Es de confianza").subtle().on_click(action(store::scam::clear)).into());
+    vstack((bar, hstack(actions).spacing(8.0))).spacing(6.0).into()
+}
+
 /// Lo que acompana al documento: aviso de imagenes, indicador mientras llega y adjuntos.
 fn html_body_parts(state: &AppState, message: &MailMessage) -> (Element, Element, Element) {
     let body = state.selected_body();
@@ -2212,13 +2242,14 @@ fn html_body_parts(state: &AppState, message: &MailMessage) -> (Element, Element
     let images_allowed = state
         .selected_body_key()
         .is_some_and(|key| state.show_images_for.contains(&key));
+    let images_blocked = state.selected_body_key().is_some_and(|key| state.scam_blocks(&key));
     let top: Element = match body {
         Some(BodyState::Failed(error)) => InfoBar::new("No se pudo abrir el mensaje")
             .message(format!("{error} Vista previa: {}", message.preview))
             .error()
             .is_closable(false)
             .into(),
-        Some(BodyState::Loaded(body)) if body.has_remote_images && !images_allowed => border(
+        Some(BodyState::Loaded(body)) if body.has_remote_images && !images_allowed && !images_blocked => border(
             grid((
                 text_block("Para proteger tu privacidad, las imágenes remotas de este mensaje están bloqueadas.")
                     .font_size(12.0)
@@ -3879,6 +3910,12 @@ mod tests {
         let empty = AppState::default();
         let mut with_body = state_with_mail();
         with_body.bodies.clear();
+        let warned = [scam::Level::Caution, scam::Level::Danger].map(|level| {
+            let mut state = state_with_mail();
+            let report = scam::Report { level, reasons: vec!["Motivo".into()] };
+            state.scam.insert(state.selected_body_key().unwrap(), store::scam::Check::Done(std::sync::Arc::new(report)));
+            state
+        });
         let reading = state_with_mail();
         let mut composing = state_with_mail();
         composing.compose.open = true;
@@ -3913,7 +3950,7 @@ mod tests {
         view_tab.settings.compact_list = true;
         view_tab.settings.sort_by = "sender".to_string();
         view_tab.settings.hide_folder_pane = true;
-        let mut chrome_states = Vec::new();
+        let mut chrome_states = Vec::from(warned);
         let mut unified = reading.clone();
         unified.unified_inbox = true;
         unified.settings.ai.enabled = true;

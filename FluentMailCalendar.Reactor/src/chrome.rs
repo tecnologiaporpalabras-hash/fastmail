@@ -901,7 +901,8 @@ fn view_tools(state: &AppState) -> Vec<RibbonItem> {
         |_| store::toggle_folder_pane(),
     );
 
-    let can_show_images = state.settings.html_view && !state.compose.open && state.selected_message().is_some();
+    let can_show_images = state.settings.html_view && !state.compose.open && state.selected_message().is_some()
+        && !state.selected_body_key().is_some_and(|key| state.scam_blocks(&key));
     let html = state.settings.html_view;
     vec![
         change_view.into(),
@@ -1129,7 +1130,12 @@ pub fn news_card() -> Element {
     card(vstack((text_block("Novedades").semibold(), text_block(NEWS_TEXT).foreground(ThemeRef::SecondaryText).wrap())).spacing(6.0)).into()
 }
 
-const NEWS_TEXT: &str = "0.2.42\n\
+const NEWS_TEXT: &str = "0.2.44\n\
+· Aviso de estafas: al abrir un correo, Pulse Mail te dice si el remitente se hace pasar por otro, si cambia la cuenta bancaria de siempre o si los enlaces engañan, y por qué lo cree. En los casos graves desactiva los enlaces y las imágenes hasta que digas que es de confianza. Se comprueba en tu equipo, sin IA.\n\n\
+0.2.43\n\
+· Ya no se repite el aviso «Cambios de lectura pendientes» por correos que se movieron o borraron desde otro sitio.\n\
+· Al despertar el equipo, si la red aún no está lista, la sincronización se reintenta a los pocos segundos y no a los cinco minutos.\n\n\
+0.2.42\n\
 · Resumen de correo: pulsa Últimas 24 h, Sin leer, Por responder o Por revisar para ver sus correos, quitarlos uno a uno o dejar el contador a cero. «Dejar todo a cero» vacía los de todas las cuentas.\n\
 · Los contadores ya bajan solos: un correo leído deja de estar por revisar y uno respondido, por responder. Actualizar sincroniza todas las cuentas y se ve la hora de la última vez.\n\
 · Los correos antiguos que lees o borras desde el móvil u otro programa también se ponen al día aquí.\n\

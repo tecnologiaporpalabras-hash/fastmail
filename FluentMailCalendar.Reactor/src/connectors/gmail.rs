@@ -33,7 +33,7 @@ const MAX_LABELS: usize = 60;
 const MAX_PAGE_SIZE: usize = 500;
 /// Cada mensaje de la lista es una peticion. Muy por debajo del limite de Gmail por usuario.
 const PARALLEL_REQUESTS: usize = 8;
-const HEADERS: [&str; 14] = [
+const HEADERS: [&str; 15] = [
     "From",
     "To",
     "Cc",
@@ -49,6 +49,8 @@ const HEADERS: [&str; 14] = [
     "List-Id",
     "Auto-Submitted",
     "Precedence",
+    // Para el aviso de estafas.
+    "Authentication-Results",
 ];
 
 pub fn fetch_profile(access_token: &str) -> Result<Profile, String> {
@@ -766,10 +768,15 @@ impl Client {
     }
 
     fn set_read(&self, message: &MailMessage, read: bool) -> Result<(), String> {
-        if read {
+        let result = if read {
             self.modify(message, &[], &["UNREAD"])
         } else {
             self.modify(message, &["UNREAD"], &[])
+        };
+        match result {
+            // Borrado desde otro sitio: no queda nada que marcar ni que reintentar.
+            Err(error) if error == NOT_FOUND => Ok(()),
+            result => result,
         }
     }
 
@@ -820,6 +827,9 @@ impl Client {
         self.post("/messages/send", &json!({"raw": encoded})).map(drop)
     }
 }
+
+/// Texto con el que Gmail responde 404 cuando el mensaje ya no existe.
+const NOT_FOUND: &str = "Requested entity was not found.";
 
 fn decode_response(status: u16, text: &str) -> Result<Value, String> {
     let value: Value = serde_json::from_str(text).unwrap_or_default();
@@ -1118,6 +1128,13 @@ mod tests {
         assert_eq!(sent[0].0, "/messages/send");
         let encoded = sent[0].1["raw"].as_str().expect("raw");
         assert!(!encoded.contains(['+', '/', '=']), "base64url sin relleno");
+    }
+
+    #[test]
+    fn marking_a_deleted_message_as_read_is_done() {
+        let (base, _) = fake_graph(|_| (404, json!({"error": {"code": 404, "message": NOT_FOUND}}).to_string()));
+        let message = MailMessage { remote_id: "ido".into(), ..Default::default() };
+        assert_eq!(Client::new(&base, "t").set_read(&message, true), Ok(()));
     }
 
     #[test]

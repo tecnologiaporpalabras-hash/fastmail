@@ -138,6 +138,24 @@ pub struct MailMessage {
     pub bulk: bool,
     /// Etiquetas del servidor que sirven para clasificar (Gmail: `CATEGORY_*`, `IMPORTANT`).
     pub labels: Vec<String>,
+    /// Lo que dijo el servidor sobre si el remitente es autentico (`Authentication-Results`).
+    #[serde(skip_serializing_if = "SenderAuth::is_unknown")]
+    pub auth: SenderAuth,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SenderAuth {
+    /// No lo dijo, no fue concluyente o el correo se guardo antes de que la app lo mirara.
+    #[default]
+    Unknown,
+    Pass,
+    Fail,
+}
+
+impl SenderAuth {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,6 +731,8 @@ pub struct UserSettings {
     pub calendar: CalendarSettings,
     /// Lo que ya se ha quitado del resumen de correo, por id de cuenta.
     pub digest: std::collections::BTreeMap<String, DigestMarks>,
+    /// Correos con aviso de estafa que el usuario ha dado por buenos (`store::scam`).
+    pub scam_cleared: Vec<String>,
 }
 
 /// Hasta que fecha se ha vaciado cada contador del resumen, y los correos quitados uno a uno.
@@ -776,6 +796,7 @@ impl Default for UserSettings {
             smart_inbox: Default::default(),
             calendar: CalendarSettings::default(),
             digest: Default::default(),
+            scam_cleared: Vec::new(),
         }
     }
 }

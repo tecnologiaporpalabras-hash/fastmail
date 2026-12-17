@@ -16,6 +16,7 @@ pub mod interest;
 pub mod later;
 pub mod templates;
 pub mod rules;
+pub mod scam;
 pub mod auto_reply;
 pub mod threads;
 
@@ -327,6 +328,8 @@ pub struct AppState {
     pub bodies: HashMap<String, BodyState>,
     /// Mensajes en los que se han permitido las imagenes remotas, solo durante esta sesion.
     pub show_images_for: Vec<String>,
+    /// Comprobacion de estafas de los correos abiertos, por la misma clave que `bodies`.
+    pub scam: HashMap<String, scam::Check>,
     pub query: String,
     pub mail_tab: MailTab,
     /// Con solo las pestanas a la vista, la cinta esta desplegada tras pulsar una.
@@ -2529,10 +2532,14 @@ fn show_cached_body(account_id: &str, message_id: &str) {
     }
     // Si no se puede ahora mismo, `ensure_body` lo hace en segundo plano.
     if let Some(body) = storage::mail_db::load_body_now(account_id, message_id) {
-        mutate(|state| {
+        let check = mutate(|state| {
             state.make_room_for_body();
             state.bodies.insert(key, BodyState::Loaded(Arc::new(body)));
+            scam::prepare(state, account_id, message_id)
         });
+        if check {
+            scam::start(account_id, message_id);
+        }
     }
 }
 
@@ -2598,11 +2605,12 @@ pub fn ensure_body(account_id: &str, message_id: &str) {
                 }
             })
         };
-        mutate(|state| {
+        let check = mutate(|state| {
             if state.find_message(&account.id, &message.id).is_none() {
                 state.bodies.remove(&key);
-                return;
+                return false;
             }
+            let loaded = result.is_ok();
             state.bodies.insert(
                 key,
                 match result {
@@ -2610,7 +2618,11 @@ pub fn ensure_body(account_id: &str, message_id: &str) {
                     Err(error) => BodyState::Failed(error),
                 },
             );
+            loaded && scam::prepare(state, &account.id, &message.id)
         });
+        if check {
+            scam::start(&account.id, &message.id);
+        }
     });
 }
 
@@ -4414,6 +4426,7 @@ fn delete_account(account_id: &str) {
         state.cal.needs_access.retain(|id| id != account_id);
         state.settings.digest.remove(account_id);
         state.bodies.retain(|key, _| !key.starts_with(&format!("{account_id}\u{1}")));
+        state.scam.retain(|key, _| !key.starts_with(&format!("{account_id}\u{1}")));
         if state.selected_account_id == account_id {
             let next = state.settings.accounts.first().map(|account| account.id.clone()).unwrap_or_default();
             state.select_account_inner(&next);
@@ -5319,12 +5332,16 @@ pub fn allow_remote_images() {
     });
 }
 
-/// Enlace pulsado en un mensaje: se abre fuera y solo si es web o correo.
-pub fn open_link(uri: &str) {
-    open_link_with_label(uri, "");
+/// Enlace pulsado en el correo `key`, que puede tener los enlaces desactivados por el aviso de
+/// estafas. Se abre fuera y solo si es web o correo.
+pub fn open_link_from(key: &str, uri: &str, label: &str) {
+    match scam::link_refusal(key) {
+        Some(reason) => set_notice(Severity::Warning, reason),
+        None => open_link_with_label(uri, label),
+    }
 }
 
-pub fn open_link_with_label(uri: &str, label: &str) {
+fn open_link_with_label(uri: &str, label: &str) {
     let lower = uri.to_ascii_lowercase();
     if let Some(address) = lower.starts_with("mailto:").then(|| &uri["mailto:".len()..]) {
         let to = address.split('?').next().unwrap_or_default().to_string();

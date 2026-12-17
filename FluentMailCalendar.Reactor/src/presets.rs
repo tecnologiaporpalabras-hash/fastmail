@@ -304,7 +304,11 @@ pub fn error_hint(account: &MailAccount, error: &str) -> Option<String> {
         );
     }
     if lower.contains("timed out") || lower.contains("os error 10060") || lower.contains("os error 11001") || lower.contains("no such host") {
-        return Some("Comprueba el servidor, el puerto y tu conexión a Internet.".to_string());
+        // Con Microsoft y Google no hay servidor ni puerto que revisar.
+        return Some(match account.provider {
+            AccountProvider::ImapSmtp => "Comprueba el servidor, el puerto y tu conexión a Internet.",
+            AccountProvider::Microsoft365 | AccountProvider::Gmail => "Comprueba tu conexión a Internet.",
+        }.to_string());
     }
     if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
         return Some("No se pudo establecer una conexión cifrada: revisa el puerto (IMAP 993/143, SMTP 465/587).".to_string());

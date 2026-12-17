@@ -303,7 +303,7 @@ fn message_root(cx: &mut RenderCx, account_id: &str, message_id: &str, key: &str
                 .on_click(move || webhost::print_in(&Slot::Message(print_key.clone())))
                 .into(),
         );
-        if !images_allowed {
+        if !images_allowed && !state.scam_blocks(key) {
             tools.push(
                 fluent::tool(icons::PICTURES, "Mostrar imágenes")
                     .on_click(move || store::allow_remote_images_for(&images_key))
@@ -343,6 +343,7 @@ fn message_root(cx: &mut RenderCx, account_id: &str, message_id: &str, key: &str
         .spacing(12.0),
         attachments,
         divider(),
+        crate::scam_bar(&state, account_id, message),
     ))
     .spacing(10.0)
     .padding(Thickness::uniform(16.0));

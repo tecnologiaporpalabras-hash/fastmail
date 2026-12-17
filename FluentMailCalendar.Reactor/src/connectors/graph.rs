@@ -192,9 +192,7 @@ pub fn download_attachment(
 }
 
 pub fn set_read(account: &MailAccount, message: &MailMessage, read: bool) -> Result<(), String> {
-    Client::for_account(account)?
-        .request("PATCH", &format!("/me/messages/{}", encode(&message.remote_id)), Some(json!({"isRead": read})))
-        .map(drop)
+    Client::for_account(account)?.set_read(message, read)
 }
 
 pub fn move_message(
@@ -453,6 +451,7 @@ fn message_from_json(value: &Value, folder_id: &str, is_inbox: bool) -> MailMess
         list_id: header("List-Id").to_string(),
         auto_submitted: !submitted.is_empty() && !submitted.eq_ignore_ascii_case("no"),
         bulk: matches!(header("Precedence").to_ascii_lowercase().as_str(), "bulk" | "list" | "junk"),
+        auth: crate::scam::sender_auth(header("Authentication-Results")),
         ..MailMessage::default()
     }
 }
@@ -475,6 +474,7 @@ fn message_from_delta(item: &Value, folder: &MailFolder, previous: Option<&MailM
             references => "internetMessageHeaders", in_reply_to => "internetMessageHeaders",
             list_unsubscribe => "internetMessageHeaders", list_id => "internetMessageHeaders",
             auto_submitted => "internetMessageHeaders", bulk => "internetMessageHeaders",
+            auth => "internetMessageHeaders",
             answered => "singleValueExtendedProperties", forwarded => "singleValueExtendedProperties",
         );
     }
@@ -786,6 +786,15 @@ impl Client {
     fn move_to(&self, message: &MailMessage, target: &str) -> Result<Value, String> {
         self.request("POST", &format!("/me/messages/{}/move", encode(&message.remote_id)),
             Some(json!({"destinationId": target})))
+    }
+
+    /// Si el mensaje ya no esta (lo movieron o borraron desde otro sitio, y al moverlo cambia de id)
+    /// no queda nada que marcar: darlo por hecho evita reintentarlo en cada sincronizacion.
+    fn set_read(&self, message: &MailMessage, read: bool) -> Result<(), String> {
+        match self.request("PATCH", &format!("/me/messages/{}", encode(&message.remote_id)), Some(json!({"isRead": read}))) {
+            Err(error) if !error.starts_with("ErrorItemNotFound:") => Err(error),
+            _ => Ok(()),
+        }
     }
 
     fn apply_queued_move(&self, message: &MailMessage, target: &MailFolder) -> Result<Option<MailMessage>, QueuedMoveError> {
@@ -1862,6 +1871,19 @@ pub(crate) mod tests {
         let inline = inline_attachments_json(&draft);
         assert_eq!(inline[0]["contentId"], "imagen1@fluentmail");
         assert_eq!(inline[0]["isInline"], true);
+    }
+
+    #[test]
+    fn marking_a_vanished_message_as_read_is_done_but_other_errors_are_not() {
+        let (base, log) = fake_graph(|request| {
+            let (status, code) = if request.path.ends_with("/ido") { (404, "ErrorItemNotFound") } else { (403, "ErrorAccessDenied") };
+            (status, json!({"error": {"code": code, "message": "x"}}).to_string())
+        });
+        let client = Client::new(&base, "t");
+        let message = |id: &str| MailMessage { remote_id: id.to_string(), ..MailMessage::default() };
+        assert_eq!(client.set_read(&message("ido"), true), Ok(()));
+        assert!(client.set_read(&message("otro"), true).is_err());
+        assert!(log.lock().expect("log")[0].body.contains("\"isRead\": true"));
     }
 
     #[test]

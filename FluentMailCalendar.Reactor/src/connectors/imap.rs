@@ -921,6 +921,12 @@ pub(super) fn message_from_headers(id: String, remote_id: &str, folder_id: &str,
     message.auto_submitted = raw("Auto-Submitted").is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("no"));
     message.bulk = raw("Precedence")
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "bulk" | "list" | "junk"));
+    // Solo la primera: la pone el servidor que recibe, y las de debajo pueden ser falsas.
+    message.auth = parsed
+        .headers_raw()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Authentication-Results"))
+        .map(|(_, value)| crate::scam::sender_auth(value))
+        .unwrap_or_default();
     message
 }
 
@@ -1116,6 +1122,17 @@ mod tests {
         assert_eq!(message.list_id, "Novedades <novedades.tienda.es>");
         let plain = super::message_from_headers("i".into(), "1", "INBOX", b"From: a@b.es\r\nAuto-Submitted: no\r\n\r\n", false);
         assert!(!plain.list_unsubscribe && !plain.auto_submitted && !plain.bulk);
+    }
+
+    #[test]
+    fn only_the_first_authentication_header_counts() {
+        use crate::model::SenderAuth;
+        let auth = |first: &str, second: &str| {
+            let header = format!("Authentication-Results: mx.b.es;\r\n\tspf=pass; dmarc={first}\r\nReceived: x\r\nAuthentication-Results: mx.b.es; dmarc={second}\r\nFrom: a@b.es\r\n\r\n");
+            super::message_from_headers("i".into(), "1", "INBOX", header.as_bytes(), false).auth
+        };
+        assert_eq!(auth("fail", "pass"), SenderAuth::Fail);
+        assert_eq!(auth("pass", "fail"), SenderAuth::Pass);
     }
 
     use super::*;

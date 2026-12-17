@@ -76,6 +76,11 @@ que no puede borrar para siempre: lo hace Gmail a los 30 días de estar en la pa
   solo lectura. Explora hasta tres tandas de referencias en un máximo de 24 carpetas y
   verifica las coincidencias que devuelve el servidor. Las cabeceras nuevas se guardan en la
   cuenta y se pueden abrir desde el hilo. El cuerpo sigue la ruta normal de descarga.
+- **Aviso de estafas (`scam.rs`, `store/scam.rs`):** reglas con puntos sobre el correo abierto, sin red ni IA. Una señal
+  débil sola no avisa; el nivel grave desactiva enlaces e imágenes. La marca «pendiente» se pone en el mismo `mutate`
+  que guarda el cuerpo, para que no se pueda pulsar un enlace sin comprobar. De `Authentication-Results` solo vale la
+  primera cabecera, y los correos guardados antes de 0.2.44 no la tienen. Una cuenta bancaria es «la de siempre» a los
+  14 días. Los IBAN de los adjuntos no se leen. Nunca se afirma que un correo sea seguro.
 - **HTML con un solo WebView2 (`webhost.rs`), compartido por lector y redactor.** Solo existe mientras
   se ve un mensaje o se redacta: al salir, el control se desmonta y sus procesos terminan. Los
   documentos se sirven desde memoria en `https://fluentmail.invalid/`, con CSP en la cabecera:
@@ -114,6 +119,10 @@ que no puede borrar para siempre: lo hace Gmail a los 30 días de estar en la pa
 - **Correos antiguos:** la sincronización normal trae lo reciente (`PAGE_SIZE` en IMAP y Gmail, `floor_epoch` en el
   delta de Graph). `connectors::refresh_older` repasa después los ya descargados de la bandeja: marcas y borrados
   en IMAP; en Graph y Gmail, solo cuáles siguen sin leer.
+- **Cambios de lectura en cola:** si el servidor responde que el mensaje ya no existe, el cambio se da por hecho;
+  si no, se reintentaría en cada sincronización para siempre. Cualquier otro error sí lo deja en la cola.
+- **Al despertar el equipo** se sincroniza enseguida, a menudo antes de que haya red. Durante los cinco minutos
+  siguientes, `store/background.rs` repite en cada ciclo las cuentas que no pudieron resolver el servidor.
 - **Calendario:** se pide la cuadrícula del mes entero (6 semanas) más las dos semanas siguientes al día elegido
   (`planner::load_range`), o el año entero en la vista de año; moverse dentro no vuelve a la red. Los eventos de
   todo el día llegan como fecha sin zona y se guardan como medianoche local, para que no cambien de día.

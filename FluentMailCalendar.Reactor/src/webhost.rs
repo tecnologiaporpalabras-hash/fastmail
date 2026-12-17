@@ -200,17 +200,18 @@ fn on_ready(slot: Slot, web: WebView) {
             if !is_own_navigation(&navigation_slot, &uri) {
                 let _ = args.set_cancel(true);
                 if args.is_user_initiated() {
-                    store::open_link(&uri);
+                    open_link(&navigation_slot, &uri, "");
                 }
             }
         })
         .ok(),
     );
+    let window_slot = slot.clone();
     registrations.extend(
-        web.on_new_window_requested(|args| {
+        web.on_new_window_requested(move |args| {
             let _ = args.set_handled(true);
             if args.is_user_initiated() {
-                store::open_link(&args.uri());
+                open_link(&window_slot, &args.uri(), "");
             }
         })
         .ok(),
@@ -249,6 +250,15 @@ fn on_ready(slot: Slot, web: WebView) {
     store::refresh_view();
 }
 
+fn open_link(slot: &Slot, uri: &str, label: &str) {
+    let key = match slot {
+        Slot::Message(key) => key.clone(),
+        Slot::Main => store::read_state(AppState::selected_body_key).unwrap_or_default(),
+        Slot::Compose => String::new(),
+    };
+    store::open_link_from(&key, uri, label);
+}
+
 /// Solo se navega al documento actual y a sus anclas: todo lo demas se abre fuera o se bloquea.
 fn is_own_navigation(slot: &Slot, uri: &str) -> bool {
     let current = with_pane(slot, |pane| pane.url.clone()).unwrap_or_default();
@@ -279,7 +289,7 @@ fn on_message(slot: &Slot, json: &str) {
     };
     let editor = with_pane(slot, |pane| pane.editor).flatten();
     if editor.is_none() && let Some(link) = message["link"].as_str() {
-        store::open_link_with_label(link, message["label"].as_str().unwrap_or_default());
+        open_link(slot, link, message["label"].as_str().unwrap_or_default());
         return;
     }
     if let Some(key) = message["k"].as_str() {
@@ -360,7 +370,7 @@ fn wanted(state: &AppState, slot: &Slot) -> Option<Wanted> {
 fn read_wanted(state: &AppState, key: &str, waiting_id: &str) -> Wanted {
     match state.bodies.get(key) {
         Some(BodyState::Loaded(body)) => {
-            let allow_images = state.show_images_for.iter().any(|item| item == key);
+            let allow_images = state.show_images_for.iter().any(|item| item == key) && !state.scam_blocks(key);
             Wanted::Read {
                 id: format!("read:{key}:{allow_images}"),
                 body: Some(body.clone()),

@@ -728,7 +728,7 @@ mod tests {
                 id: id.to_string(), name: name.to_string(), role, unread, total,
             };
             let count = 70_usize;
-            let messages: Vec<MailMessage> = (0..count).map(|index| {
+            let mut messages: Vec<MailMessage> = (0..count).map(|index| {
                 let (name, user) = PEOPLE[index % PEOPLE.len()];
                 MailMessage {
                     id: format!("{account}-{index}"),
@@ -745,6 +745,10 @@ mod tests {
                     ..MailMessage::default()
                 }
             }).collect();
+            // Dos con aviso de estafa: grave y leve.
+            messages[0].sender = "Lucía Ferrer <lucia.ferrer@ejemp1o.invalid>".into();
+            messages[0].subject = "Urgente: nueva cuenta para el pago".into();
+            messages[1].sender = "Correos <envios@paquete-retenido.invalid>".into();
             let unread = messages.iter().filter(|message| message.unread).count() as u32;
             save_mail_cache(account, &MailCache {
                 folders: vec![
@@ -767,6 +771,16 @@ mod tests {
                         "<p>Texto de relleno para que el mensaje tenga varios párrafos y se pueda desplazar.</p>".repeat(1 + index % 12),
                     )),
                     ..MessageBody::default()
+                };
+                let body = if index == 0 {
+                    let text = "Es urgente: hemos cambiado de cuenta. Haz el pago en DE89 3704 0044 0532 0130 00.";
+                    MessageBody {
+                        text: text.into(),
+                        html: Some(format!("<p>{text}</p><p><a href=\"https://malo.invalid/x\">https://ejemplo.invalid</a></p>")),
+                        ..body
+                    }
+                } else {
+                    body
                 };
                 assert!(mail_db::save_body(account, &message.id, &body).unwrap());
             }

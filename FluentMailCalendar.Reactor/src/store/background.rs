@@ -42,6 +42,7 @@ pub fn start() {
         let mut watched = HashMap::<String, Watch>::new();
         let mut last_tick = SystemTime::now();
         let mut last_poll = Instant::now();
+        let mut resumed_at = None;
         loop {
             let accounts = read(|state| {
                 if state.settings.background_sync && !state.offline {
@@ -57,6 +58,7 @@ pub fn start() {
             last_tick = now;
             if resumed {
                 watched.clear();
+                resumed_at = Some(Instant::now());
             }
             watched.retain(|_, watch| {
                 if !accounts.contains(&watch.account) {
@@ -85,10 +87,22 @@ pub fn start() {
                 for account in &accounts {
                     sync_account(&account.id);
                 }
+            } else if resumed_at.is_some_and(|at: Instant| at.elapsed() < POLL) {
+                // Al despertar el equipo la red tarda unos segundos: no se espera al siguiente sondeo.
+                for account in &accounts {
+                    if read(|state| state.mail.get(&account.id).and_then(|mail| mail.error.as_deref()).is_some_and(is_unresolved_host)) {
+                        sync_account(&account.id);
+                    }
+                }
             }
             thread::sleep(TICK);
         }
     });
+}
+
+/// Windows aun no puede resolver nombres (WSAHOST_NOT_FOUND o WSATRY_AGAIN): casi siempre, sin red.
+fn is_unresolved_host(error: &str) -> bool {
+    error.contains("os error 11001") || error.contains("os error 11002")
 }
 
 fn watch(account: MailAccount) -> Watch {
@@ -137,4 +151,15 @@ fn watch(account: MailAccount) -> Watch {
         status.retry_at = result.is_err().then(|| Instant::now() + POLL);
     });
     Watch { account, status }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_unresolved_host;
+
+    #[test]
+    fn only_name_resolution_failures_are_retried_after_resuming() {
+        assert!(is_unresolved_host("io: Host desconocido. (os error 11001) — Comprueba tu conexión a Internet."));
+        assert!(!is_unresolved_host("La sesión de Microsoft ha caducado: invalid_grant"));
+    }
 }
