@@ -35,7 +35,7 @@ const MONTHS: [&str; 12] = [
 ];
 pub const WEEKDAY_INITIALS: [&str; 7] = ["L", "M", "X", "J", "V", "S", "D"];
 pub const WEEKDAY_SHORT: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
-const WEEKDAY_LONG: [&str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
+pub const WEEKDAY_LONG: [&str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
 
 pub fn month_name(month: u32) -> &'static str {
     MONTHS[(month.clamp(1, 12) - 1) as usize]

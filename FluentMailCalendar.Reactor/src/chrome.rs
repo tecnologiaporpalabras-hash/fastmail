@@ -30,6 +30,7 @@ fn search_input(state: &AppState) -> AutoSuggestBox {
 
 const SYNC_NOW: &str = "Sincronizar";
 const MY_DAY: &str = "Mi día";
+const BRIEFING: &str = "Mi briefing";
 const BACKGROUNDS: &str = "Fondo y apariencia";
 const ACCOUNTS: &str = "Cuentas";
 const SETTINGS: &str = "Configuración";
@@ -47,6 +48,7 @@ pub fn title_tools(state: &AppState) -> Element {
             entries.push(Entry::item(SYNC_NOW, icons::SYNC));
         }
         entries.extend([
+            Entry::item(BRIEFING, icons::TODAY),
             Entry::item(BACKGROUNDS, icons::PICTURES),
             Entry::item(ACCOUNTS, icons::ADDRESS_BOOK),
             Entry::item(SETTINGS, icons::SETTING),
@@ -55,6 +57,7 @@ pub fn title_tools(state: &AppState) -> Element {
         ]);
         context_menu::show(entries, None, |label| match label.as_str() {
             SYNC_NOW => store::sync_all(),
+            BRIEFING => store::briefing::open(),
             BACKGROUNDS => store::open_settings(store::SettingsSection::Appearance),
             ACCOUNTS => store::open_settings(store::SettingsSection::Accounts),
             SETTINGS => store::set_page(AppPage::Settings),
@@ -755,6 +758,11 @@ fn home_tools(state: &AppState) -> Vec<RibbonItem> {
             .into(),
         snooze_menu.into(),
         later_menu(state).into(),
+        tool(icons::TODAY, BRIEFING)
+            .tint(context_menu::BLUE)
+            .tooltip("Agenda, correos por responder y avisos de hoy")
+            .on_click(store::briefing::open)
+            .into(),
         filter_menu.into(),
         RibbonItem::Separator,
         RibbonItem::Custom(people.into(), 188.0),
@@ -1130,7 +1138,21 @@ pub fn news_card() -> Element {
     card(vstack((text_block("Novedades").semibold(), text_block(NEWS_TEXT).foreground(ThemeRef::SecondaryText).wrap())).spacing(6.0)).into()
 }
 
-const NEWS_TEXT: &str = "0.2.44\n\
+const NEWS_TEXT: &str = "0.2.49\n\
+· Códigos de verificación: cuando llega un correo con un código, el aviso de Windows trae un botón para copiarlo sin abrir el correo. Se busca en tu equipo, sin IA, y no queda en el historial del portapapeles.\n\n\
+0.2.48\n\
+· Cada tema tiene su color: Factura en rojo, Pedido en naranja, Reunión en verde… y lo puedes cambiar, o quitar, en Configuración › Bandeja inteligente › Colores de las etiquetas. Se ve en la lista y en el correo abierto.\n\n\
+0.2.47\n\
+· Selección de varios correos: Mayús+clic marca todos los que hay entre dos, Ctrl+clic marca o desmarca uno, y pulsar el título de un día («Hoy», «Ayer»…) marca todos los de ese día. Se archivan, eliminan, marcan como leídos o llevan a No deseado de una vez, también en la bandeja unificada.\n\
+· Filtro de correo no deseado que aprende de ti: cada correo que llevas a No deseado, o sacas de ahí, le enseña. Cuando ha visto bastantes, aparta él solo el correo nuevo que se parece mucho, nunca el de alguien a quien has escrito. Se desactiva o se reinicia en Configuración › Bandeja inteligente.\n\
+· El tema del correo (Pedido, Newsletter, Factura…) aparece en la lista junto al remitente cuando cabe.\n\
+· La conversación se abre con un icono de bocadillos junto al de la etiqueta.\n\n\
+0.2.46\n\
+· Pestañas como en Outlook: la bandeja se divide en Prioritarios y Otros. Las demás vistas (Todos, Requieren respuesta, Clientes…) vuelven al desactivarlo en Configuración › Bandeja inteligente.\n\
+· El correo abierto tiene más sitio: la fecha va junto al remitente, la conversación y la clasificación junto a «Para», y las correcciones de interés, tema, prioridad y remitente están en un solo botón con forma de etiqueta.\n\n\
+0.2.45\n\
+· Briefing diario: la primera vez que abres Pulse Mail cada mañana ves tus citas y huecos libres, las tareas que vencen, los correos que esperan tu respuesta, los que siguen sin contestarte y los sospechosos. Los boletines sin leer se archivan juntos. Se elige la hora, o se quita, en Configuración › Notificaciones, y «Mi briefing» lo vuelve a abrir. Se prepara en tu equipo, sin IA.\n\n\
+0.2.44\n\
 · Aviso de estafas: al abrir un correo, Pulse Mail te dice si el remitente se hace pasar por otro, si cambia la cuenta bancaria de siempre o si los enlaces engañan, y por qué lo cree. En los casos graves desactiva los enlaces y las imágenes hasta que digas que es de confianza. Se comprueba en tu equipo, sin IA.\n\n\
 0.2.43\n\
 · Ya no se repite el aviso «Cambios de lectura pendientes» por correos que se movieron o borraron desde otro sitio.\n\

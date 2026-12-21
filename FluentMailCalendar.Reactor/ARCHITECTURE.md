@@ -81,6 +81,15 @@ que no puede borrar para siempre: lo hace Gmail a los 30 días de estar en la pa
   que guarda el cuerpo, para que no se pueda pulsar un enlace sin comprobar. De `Authentication-Results` solo vale la
   primera cabecera, y los correos guardados antes de 0.2.44 no la tienen. Una cuenta bancaria es «la de siempre» a los
   14 días. Los IBAN de los adjuntos no se leen. Nunca se afirma que un correo sea seguro.
+- **Códigos de verificación (`codes.rs`):** el aviso de un correo nuevo lleva un botón «Copiar» si trae un código. Reglas
+  sin red ni IA sobre el asunto y el extracto; si hablan de un código y no se ve (IMAP no da extracto), se descarga el
+  cuerpo. Ante la duda no hay botón. Entra también lo de «Otros». El código se copia fuera del historial del portapapeles.
+  La pulsación solo llega con la app abierta: no hay activador COM registrado.
+- **Briefing diario (`store/briefing.rs`, `briefing_view.rs`):** panel sobre la ventana con agenda, correos por responder,
+  esperas, sospechosos y boletines, sin IA. `build` es puro y se calcula en cada dibujo; solo la agenda, las tareas y la
+  revisión de estafas se piden al abrirlo. Sale al arrancar si toca y no hay nada a medias; con la app ya abierta llega un
+  aviso de Windows y el panel sale al pulsarlo. `settings.briefing_shown` guarda el último día. Con el panel abierto,
+  `handle_key` ignora los atajos: si no, Supr borraría un correo tapado.
 - **HTML con un solo WebView2 (`webhost.rs`), compartido por lector y redactor.** Solo existe mientras
   se ve un mensaje o se redacta: al salir, el control se desmonta y sus procesos terminan. Los
   documentos se sirven desde memoria en `https://fluentmail.invalid/`, con CSP en la cabecera:

@@ -190,6 +190,12 @@ impl Tool {
         self.menu(items, on_item)
     }
 
+    /// Sin la flecha de menu, para un boton de solo icono que abre un menu.
+    pub fn without_arrow(mut self) -> Self {
+        self.plain_menu = true;
+        self
+    }
+
     pub fn text_menu(mut self, items: Vec<MenuItemDef>, on_item: impl Fn(String) + 'static) -> Self {
         self.popup = Popup::Text(items, Rc::new(on_item));
         self

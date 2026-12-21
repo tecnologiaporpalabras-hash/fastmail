@@ -733,6 +733,10 @@ pub struct UserSettings {
     pub digest: std::collections::BTreeMap<String, DigestMarks>,
     /// Correos con aviso de estafa que el usuario ha dado por buenos (`store::scam`).
     pub scam_cleared: Vec<String>,
+    /// Briefing diario: si sale solo, desde que hora y el ultimo dia que salio (`2026-12-17`).
+    pub briefing_daily: bool,
+    pub briefing_hour: u32,
+    pub briefing_shown: String,
 }
 
 /// Hasta que fecha se ha vaciado cada contador del resumen, y los correos quitados uno a uno.
@@ -797,6 +801,9 @@ impl Default for UserSettings {
             calendar: CalendarSettings::default(),
             digest: Default::default(),
             scam_cleared: Vec::new(),
+            briefing_daily: true,
+            briefing_hour: 7,
+            briefing_shown: String::new(),
         }
     }
 }

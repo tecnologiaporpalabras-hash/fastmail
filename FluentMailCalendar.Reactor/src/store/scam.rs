@@ -22,6 +22,8 @@ const MAX_PREVIOUS: usize = 60;
 /// estafa daria por buena la cuenta que trajo el primero.
 const SETTLED_SECS: i64 = 14 * 86_400;
 const MAX_CLEARED: usize = 500;
+/// Correos sin leer que se revisan de una vez para el briefing.
+const MAX_SCANNED: usize = 80;
 const BLOCKED: &str = "Los enlaces de este correo están desactivados porque parece una estafa. Si te fías, pulsa «Es de confianza».";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +39,11 @@ impl AppState {
             Check::Done(report) if report.level != Level::None => Some(report),
             _ => None,
         }
+    }
+
+    /// El usuario ya ha dicho que ese correo es de confianza.
+    pub fn scam_cleared(&self, account_id: &str, message: &MailMessage) -> bool {
+        self.settings.scam_cleared.contains(&fingerprint(account_id, message))
     }
 
     /// Sus enlaces e imagenes remotas estan desactivados.
@@ -72,7 +79,7 @@ pub(super) fn prepare(state: &mut AppState, account_id: &str, message_id: &str) 
     let Some(message) = state.find_message(account_id, message_id) else { return false };
     let written_here = message.is_draft
         || matches!(role_of(state, account_id, message), Some(FolderRole::Sent | FolderRole::Drafts));
-    if written_here || state.settings.scam_cleared.contains(&fingerprint(account_id, message)) {
+    if written_here || state.scam_cleared(account_id, message) {
         return false;
     }
     state.scam.insert(key, Check::Pending);
@@ -117,6 +124,35 @@ fn check(account_id: &str, message_id: &str, key: &str) -> Option<Report> {
     })?;
     let settled = if scam::find_ibans(&body.text).is_empty() { HashSet::new() } else { settled_ibans(&message) };
     Some(scam::analyze(&message, &body, &known(), &settled))
+}
+
+/// Correos sin leer de la bandeja, desde `since`, que merecen aviso. Los que aun no se han descargado
+/// se juzgan solo por su cabecera. Bloquea: llamar desde un hilo.
+pub(super) fn scan_unread(since: i64) -> Vec<(String, String, Level)> {
+    let recent = read(|state| {
+        let mut found: Vec<(String, MailMessage)> = Vec::new();
+        for account in &state.settings.accounts {
+            let messages = super::digest::inbox_messages(state, &account.id)
+                .filter(|message| message.unread && message.date_epoch >= since && !state.scam_cleared(&account.id, message));
+            found.extend(messages.map(|message| (account.id.clone(), message.clone())));
+        }
+        found.sort_by_key(|(_, message)| std::cmp::Reverse(message.date_epoch));
+        found.truncate(MAX_SCANNED);
+        found
+    });
+    if recent.is_empty() {
+        return Vec::new();
+    }
+    let known = known();
+    recent
+        .into_iter()
+        .filter_map(|(account, message)| {
+            let body = storage::mail_db::load_body(&account, &message.id).ok().flatten().unwrap_or_default();
+            let settled = if scam::find_ibans(&body.text).is_empty() { HashSet::new() } else { settled_ibans(&message) };
+            let level = scam::analyze(&message, &body, &known, &settled).level;
+            (level != Level::None).then_some((account, message.id, level))
+        })
+        .collect()
 }
 
 fn known() -> Arc<Known> {

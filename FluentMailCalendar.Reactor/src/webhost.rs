@@ -691,9 +691,26 @@ pub fn paste_signature() {
 
 /// Copia texto al portapapeles de Windows.
 pub fn copy_text(text: &str) -> bool {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    copy(text, false)
+}
+
+/// Como `copy_text`, pero sin dejarlo en el historial (Win+V) ni subirlo al portapapeles en la nube.
+pub fn copy_secret(text: &str) -> bool {
+    // Otra app puede tener el portapapeles abierto un instante; aqui nadie va a ver el fallo.
+    (0..10).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        copy(text, true)
+    })
+}
+
+fn copy(text: &str, secret: bool) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
     use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
 
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -719,8 +736,45 @@ pub fn copy_text(text: &str) -> bool {
                 GlobalFree(memory);
             }
         }
+        if copied && secret {
+            // Windows mira estos formatos: un DWORD a cero dice que no.
+            for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+                let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                let format = RegisterClipboardFormatW(name.as_ptr());
+                let flag = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, std::mem::size_of::<u32>());
+                if !flag.is_null() && (format == 0 || SetClipboardData(format, flag).is_null()) {
+                    GlobalFree(flag);
+                }
+            }
+        }
         CloseClipboard();
         copied
+    }
+}
+
+#[cfg(test)]
+pub fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: solo se lee dentro del tamano del bloque y antes de desbloquearlo.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let mut text = None;
+        if !handle.is_null() {
+            let data = GlobalLock(handle) as *const u16;
+            if !data.is_null() {
+                let wide = std::slice::from_raw_parts(data, GlobalSize(handle) / 2);
+                let end = wide.iter().position(|unit| *unit == 0).unwrap_or(wide.len());
+                text = Some(String::from_utf16_lossy(&wide[..end]));
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        text
     }
 }
 

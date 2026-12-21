@@ -14,6 +14,7 @@ enum Action {
     AutoArchive,
     Block,
     Rule,
+    Spam(bool),
     Snooze,
     Mail(SwipeAction),
     Move(String),
@@ -133,6 +134,17 @@ impl RowMenu {
             menu.entries.push(Entry::sub("Remitente", glyph::PERSON, items));
         }
 
+        if state.settings.smart_inbox.spam_filter {
+            let junk = folders.iter().find(|folder| folder.role == crate::model::FolderRole::Junk);
+            match junk {
+                Some(junk) if junk.id == message.display_folder() => {
+                    push!(menu, menu.item("No es correo no deseado", glyph::BLOCK, Action::Spam(false), true));
+                }
+                Some(_) => push!(menu, menu.item("Es correo no deseado", glyph::BLOCK, Action::Spam(true), true)),
+                None => {}
+            }
+        }
+
         menu.entries.push(Entry::Separator);
         let destinations = folders
             .iter()
@@ -195,6 +207,8 @@ impl RowMenu {
                 }
             }
             Action::Block => store::rules::block_sender(&self.account, &self.message),
+            Action::Spam(true) => store::spam::is_spam(&self.account, &self.message),
+            Action::Spam(false) => store::spam::not_spam(&self.account, &self.message),
             Action::Rule => store::rules::rule_from_message(&self.account, &self.message),
             Action::Snooze => {
                 if store::select_from_window(&self.account, &self.message) {

@@ -324,7 +324,7 @@ fn one_edit_apart(one: &str, other: &str) -> bool {
 // ---------- Texto ----------
 
 /// Minusculas, sin tildes y con un solo espacio entre palabras.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.to_lowercase()
         .chars()
         .map(|ch| match ch {

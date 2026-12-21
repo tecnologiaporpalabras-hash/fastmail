@@ -261,6 +261,7 @@ fn wake(due: Vec<Snoozed>) {
         lines: vec![subject],
         tag: format!("pospuesto-{}", first.until),
         group: "correo",
+        code: None,
         sound: "ms-winsoundevent:Notification.Reminder",
     });
     set_notice(Severity::Info, format!("{title}: ya está en la bandeja, sin leer."));
@@ -462,6 +463,7 @@ fn tick(now: i64) {
             lines: vec![subject.clone(), format!("Enviado {}", when_label(item.sent_at, local_now()))],
             tag: format!("sin-respuesta-{}", item.sent_at),
             group: "correo",
+            code: None,
             sound: "ms-winsoundevent:Notification.Reminder",
         });
         set_notice(Severity::Info, format!("Nadie ha respondido a «{subject}». Lo tienes en Más tarde."));

@@ -753,6 +753,10 @@ pub struct PointerEventInfo {
     pub is_left_button_pressed: bool,
     pub is_right_button_pressed: bool,
     pub is_middle_button_pressed: bool,
+    /// Mayus pulsada durante el evento.
+    pub is_shift_pressed: bool,
+    /// Ctrl pulsada durante el evento.
+    pub is_control_pressed: bool,
 }
 
 /// UI Automation properties applied via [`Modifiers::accessibility`].

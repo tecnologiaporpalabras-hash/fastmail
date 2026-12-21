@@ -136,11 +136,7 @@ fn update_projection(state: &mut AppState, account_id: &str, items: Vec<PendingM
     };
     let indexed: std::collections::HashSet<_> =
         items.iter().map(|item| item.message.id.as_str()).collect();
-    if state.selected_account_id == account_id {
-        state
-            .checked_message_ids
-            .retain(|id| !indexed.contains(id.as_str()));
-    }
+    state.checked.retain(|(account, id)| account != account_id || !indexed.contains(id.as_str()));
     mail.pending_moves = items;
     mail.project_moves(account);
 }

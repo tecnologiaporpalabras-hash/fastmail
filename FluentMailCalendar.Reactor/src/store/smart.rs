@@ -53,6 +53,9 @@ impl AppState {
     }
 
     pub fn current_view_id(&self) -> &str {
+        if self.settings.smart_inbox.outlook_tabs {
+            return self.settings.smart_inbox.resolve(&self.smart.view);
+        }
         if self.smart.view.is_empty() {
             if self.settings.smart_inbox.start_with_interesting
                 && self.settings.smart_inbox.find("interesting").is_some_and(|view| !view.hidden)
@@ -261,6 +264,39 @@ pub fn set_view(id: &str) {
         state.smart.view = id.to_string();
         state.visible_count = services::PAGE_SIZE;
     });
+}
+
+pub fn set_outlook_tabs(enabled: bool) {
+    if read(|state| state.settings.smart_inbox.outlook_tabs == enabled) {
+        return;
+    }
+    save_settings_after(|state| {
+        state.settings.smart_inbox.outlook_tabs = enabled;
+        state.smart.view.clear();
+        state.visible_count = services::PAGE_SIZE;
+    });
+}
+
+/// Color de la etiqueta de un tema; `swatch` es un id de `tag_colors::SWATCHES`.
+pub fn set_tag_color(category: Category, swatch: &str) {
+    use crate::tag_colors::{SWATCHES, default_for, index_for};
+    // El desplegable avisa tambien al mostrarse: solo se guarda un cambio de verdad.
+    if read(|state| SWATCHES[index_for(&state.settings.smart_inbox.tag_colors, category)].0 == swatch) {
+        return;
+    }
+    save_settings_after(|state| {
+        let colors = &mut state.settings.smart_inbox.tag_colors;
+        if default_for(category) == swatch {
+            colors.remove(category.key());
+        } else {
+            colors.insert(category.key().to_string(), swatch.to_string());
+        }
+    });
+}
+
+/// Vuelve a los colores de por defecto.
+pub fn reset_tag_colors() {
+    save_settings_after(|state| state.settings.smart_inbox.tag_colors.clear());
 }
 
 pub fn set_enabled(enabled: bool) {
@@ -538,13 +574,13 @@ pub fn view_counts(state: &AppState) -> Vec<(String, String, usize)> {
         .settings
         .smart_inbox
         .visible()
-        .map(|view| {
+        .map(|(view, name)| {
             let count = inbox
                 .iter()
                 .filter(|(account, message, interest)| view.filter.interest.is_none_or(|value| value == *interest)
                     && view.filter.matches(message, state.analysis_for(&account.id, &message.id)))
                 .count();
-            (view.id.clone(), view.name.clone(), count)
+            (view.id.clone(), name.to_string(), count)
         })
         .collect()
 }

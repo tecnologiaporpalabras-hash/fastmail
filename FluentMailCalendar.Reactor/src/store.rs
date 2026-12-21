@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod ai;
+pub mod briefing;
 pub mod calendar;
 pub mod digest;
 mod background;
@@ -17,6 +18,7 @@ pub mod later;
 pub mod templates;
 pub mod rules;
 pub mod scam;
+pub mod spam;
 pub mod auto_reply;
 pub mod threads;
 
@@ -368,7 +370,10 @@ pub struct AppState {
     pub visible_count: usize,
     pub category_filter: String,
     pub selection_mode: bool,
-    pub checked_message_ids: Vec<String>,
+    /// Correos marcados en modo seleccion: cuenta y mensaje (la bandeja unificada mezcla cuentas).
+    pub checked: Vec<(String, String)>,
+    /// Ultimo correo marcado o abierto: Mayus+clic marca desde el hasta el pulsado.
+    pub selection_anchor: Option<(String, String)>,
     pub confirm_permanent_delete: Vec<String>,
     pub confirm_delete_account_id: String,
     pub notice: Option<Notice>,
@@ -418,6 +423,7 @@ pub struct AppState {
     pub photo_uris: HashMap<String, Option<String>>,
     pub ai: ai::AiState,
     pub digest: digest::DigestState,
+    pub briefing: briefing::BriefingUi,
     pub smart: smart::SmartState,
     pub semantic: semantic::SemanticState,
 }
@@ -735,7 +741,10 @@ impl AppState {
         self.selected_message_id = None;
         self.opened_by_removal = None;
         self.folders_open = false;
-        self.checked_message_ids.clear();
+        // Otra carpeta u otra vista: la seleccion no viaja con ella.
+        self.selection_mode = false;
+        self.selection_anchor = None;
+        self.checked.clear();
         self.query.clear();
         self.indexed_search = None;
         self.server_search = None;
@@ -784,8 +793,8 @@ impl AppState {
                 }
             }
         }
+        self.checked.retain(|(account, id)| account != account_id || !ids.contains(id));
         if visible_account {
-            self.checked_message_ids.retain(|id| !ids.contains(id));
             if self.selected_message_id.as_ref().is_some_and(|id| ids.contains(id)) {
                 self.open_after_removal(next_selected);
             }
@@ -1088,6 +1097,7 @@ fn spawn(name: &str, job: impl FnOnce() + Send + 'static) {
                 state.form.testing = false;
                 state.form.awaiting_first_sync = false;
                 state.calendar_loading = false;
+                state.briefing.loading = false;
                 state.ai.testing = false;
                 if name_for_log.starts_with("ai-") && name_for_log != "ai-test" {
                     state.ai.request_running = false;
@@ -1194,6 +1204,7 @@ pub fn start() {
     }
     background::start();
     later::start();
+    briefing::start();
     start_reminders();
     if read(|state| state.settings.show_my_day) {
         load_calendar();
@@ -1325,6 +1336,7 @@ pub fn sync_account(account_id: &str) {
         if result.is_ok() {
             save_cache_for(&account.id);
             rules::after_sync(&account.id);
+            spam::after_sync(&account.id);
             auto_reply::after_sync(&account.id);
         }
         if repeat {
@@ -1464,11 +1476,9 @@ fn fetch_first_page(account: &MailAccount, folder: &MailFolder) -> Result<(), St
         if let Some(cursor) = cursor {
             match graph::fetch_delta(account, folder, &cursor, &cached) {
                 Ok(Some(delta)) => {
-                    let toast = mail_toast(account, folder, &cached, &delta.updated);
+                    let arrived = arrived_mail(account, folder, &cached, &delta.updated);
                     mutate(|state| state.apply_graph_delta(&account.id, &folder.id, delta));
-                    if let Some(toast) = toast {
-                        notify::show(toast);
-                    }
+                    announce_mail(account, arrived);
                     return Ok(());
                 }
                 Ok(None) => {}
@@ -1483,28 +1493,60 @@ fn fetch_first_page(account: &MailAccount, folder: &MailFolder) -> Result<(), St
         AccountProvider::ImapSmtp => connectors::refresh_imap(account, folder, PAGE_SIZE as u32, &cached)?,
         _ => connectors::fetch_messages(account, folder, 0, PAGE_SIZE as u32)?,
     };
-    let toast = mail_toast(account, folder, &cached, &page.messages);
+    let arrived = arrived_mail(account, folder, &cached, &page.messages);
     mutate(|state| {
         if let Some(mail) = state.mail.get_mut(&account.id) {
             mail.graph_cursors.remove(&folder.id);
         }
         state.apply_page(&account.id, &folder.id, 0, page);
     });
-    if let Some(toast) = toast {
-        notify::show(toast);
-    }
+    announce_mail(account, arrived);
     Ok(())
 }
 
-fn mail_toast(account: &MailAccount, folder: &MailFolder, cached: &[MailMessage], fresh: &[MailMessage]) -> Option<notify::Toast> {
+/// Correos recien llegados a la bandeja de entrada de los que hay que avisar.
+fn arrived_mail(account: &MailAccount, folder: &MailFolder, cached: &[MailMessage], fresh: &[MailMessage]) -> Vec<MailMessage> {
     if folder.role != FolderRole::Inbox || !read(|state| state.settings.notify_mail && state.mail.contains_key(&account.id)) {
-        return None;
+        return Vec::new();
     }
     let known = cached.iter().map(|message| message.id.clone()).collect();
     let newest = cached.iter().map(|message| message.date_epoch).max().unwrap_or(0);
-    let new_mail = notify::new_mail(&known, newest, fresh);
+    notify::new_mail(&known, newest, fresh).into_iter().cloned().collect()
+}
+
+/// Avisa del correo nuevo. Los que traen un codigo de verificacion salen aparte, con un boton para
+/// copiarlo; si no se ve en el asunto ni en el extracto (IMAP no lo da), se mira en el cuerpo.
+fn announce_mail(account: &MailAccount, arrived: Vec<MailMessage>) {
+    const CODE_TOASTS: usize = 3;
+    let mut codes = 0;
+    let mut rest = Vec::new();
+    for message in &arrived {
+        let code = if codes < CODE_TOASTS && crate::codes::mentions_code(message) {
+            verification_code(account, message)
+        } else {
+            None
+        };
+        if let Some(code) = code {
+            codes += 1;
+            notify::show(notify::code_toast(message, code));
+        } else if message.category != "other" {
+            rest.push(message);
+        }
+    }
     let name = if account.alias.trim().is_empty() { &account.email } else { &account.alias };
-    notify::mail_toast(name, &new_mail)
+    if let Some(toast) = notify::mail_toast(name, &rest) {
+        notify::show(toast);
+    }
+}
+
+fn verification_code(account: &MailAccount, message: &MailMessage) -> Option<String> {
+    crate::codes::in_summary(message).or_else(|| match connectors::fetch_body(account, message) {
+        Ok(body) => crate::codes::find(&message.subject, &body.text),
+        Err(error) => {
+            storage::log_fault("codigo-aviso", &error);
+            None
+        }
+    })
 }
 
 impl AppState {
@@ -1781,7 +1823,7 @@ pub fn submit_search(query: String) {
         state.search_open = false;
         state.search_everywhere = everywhere;
         state.selection_mode = false;
-        state.checked_message_ids.clear();
+        state.checked.clear();
         if state.search_tab == SearchTab::Contacts {
             state.search_tab = SearchTab::All;
         }
@@ -2265,7 +2307,7 @@ pub fn show_inbox_digest() {
             state.selected_message_id = None;
             state.external_mail = None;
             state.selection_mode = false;
-            state.checked_message_ids.clear();
+            state.checked.clear();
         });
         digest::refresh_if_due();
     }
@@ -2384,12 +2426,166 @@ pub fn set_category_filter(category: &str) {
 
 pub fn toggle_selection_mode() {
     mutate(|state| {
-        if state.unified_inbox {
-            return;
-        }
         state.selection_mode = !state.selection_mode;
-        state.checked_message_ids.clear();
+        state.checked.clear();
+        state.selection_anchor = None;
     });
+}
+
+/// Entra en modo seleccion; el correo abierto, si lo hay, queda marcado como en Outlook.
+fn start_selection(state: &mut AppState) {
+    if !state.selection_mode {
+        state.selection_mode = true;
+        state.checked.clear();
+        if let Some(row) = state.selected_row() {
+            state.selection_anchor = Some(row.clone());
+            state.checked.push(row);
+        }
+    }
+}
+
+/// Ctrl+clic: marca o desmarca un correo.
+pub fn toggle_check(account_id: &str, message_id: &str) {
+    mutate(|state| {
+        start_selection(state);
+        let row = (account_id.to_string(), message_id.to_string());
+        if let Some(index) = state.checked.iter().position(|item| *item == row) {
+            state.checked.remove(index);
+        } else {
+            state.checked.push(row.clone());
+        }
+        state.selection_anchor = Some(row);
+    });
+}
+
+/// Mayus+clic: marca todos los correos entre el ultimo marcado (o el abierto) y el pulsado.
+pub fn check_range(account_id: &str, message_id: &str) {
+    mutate(|state| {
+        let row = (account_id.to_string(), message_id.to_string());
+        let anchor = state.selection_anchor.clone().or_else(|| state.selected_row());
+        start_selection(state);
+        let rows = state.visible_rows();
+        for item in rows_between(&rows, anchor.as_ref(), &row) {
+            if !state.checked.contains(item) {
+                state.checked.push(item.clone());
+            }
+        }
+    });
+}
+
+/// Filas de `anchor` a `row`, en cualquier sentido. Sin ancla (o si ya no esta), solo `row`.
+fn rows_between<'a>(rows: &'a [(String, String)], anchor: Option<&(String, String)>, row: &(String, String)) -> &'a [(String, String)] {
+    let Some(end) = rows.iter().position(|item| item == row) else { return &[] };
+    let start = anchor.and_then(|anchor| rows.iter().position(|item| item == anchor)).unwrap_or(end);
+    &rows[start.min(end)..=start.max(end)]
+}
+
+/// Pulsar el titulo de un dia: marca todos sus correos, o los desmarca si ya lo estaban.
+pub fn check_group(rows: Vec<(String, String)>) {
+    mutate(|state| {
+        start_selection(state);
+        if rows.iter().all(|row| state.checked.contains(row)) {
+            state.checked.retain(|row| !rows.contains(row));
+        } else {
+            for row in rows {
+                if !state.checked.contains(&row) {
+                    state.checked.push(row);
+                }
+            }
+        }
+    });
+}
+
+/// Marcados agrupados por cuenta, en el orden en que se marcaron.
+fn checked_by_account() -> Vec<(MailAccount, Vec<String>)> {
+    read(|state| {
+        let mut groups: Vec<(MailAccount, Vec<String>)> = Vec::new();
+        for (account_id, id) in &state.checked {
+            let Some(account) = state.settings.accounts.iter().find(|account| account.id == *account_id) else { continue };
+            match groups.iter_mut().find(|(group, _)| group.id == account.id) {
+                Some((_, ids)) => ids.push(id.clone()),
+                None => groups.push((account.clone(), vec![id.clone()])),
+            }
+        }
+        groups
+    })
+}
+
+/// Lleva los marcados de cada cuenta a su carpeta con ese papel (Archivo, Papelera, No deseado).
+/// Tras actuar sobre los marcados se sale del modo seleccion, como en Outlook.
+fn end_selection() {
+    mutate(|state| {
+        state.selection_mode = false;
+        state.selection_anchor = None;
+        state.checked.clear();
+    });
+}
+
+fn move_checked(role: FolderRole, done: &'static str) -> usize {
+    let mut missing = 0;
+    let groups = checked_by_account();
+    end_selection();
+    for (account, ids) in groups {
+        let target = read(|state| {
+            let mail = state.mail.get(&account.id)?;
+            let target = services::folder_with_role(&mail.folders, role)?.clone();
+            let ids: Vec<String> = ids.iter().filter(|id| {
+                mail.messages.iter().any(|message| message.id == **id && message.display_folder() != target.id)
+            }).cloned().collect();
+            Some((target, ids))
+        });
+        match target {
+            Some((target, ids)) if !ids.is_empty() => move_in_account(account, ids, target, done),
+            Some(_) => {}
+            None => missing += 1,
+        }
+    }
+    missing
+}
+
+pub fn archive_checked() {
+    if move_checked(FolderRole::Archive, "archivado(s)") > 0 {
+        set_notice(Severity::Warning, "Alguna cuenta no tiene carpeta de archivo: sus correos siguen donde estaban.");
+    }
+}
+
+/// A la papelera; los que ya estaban en ella se borran del todo, como con un solo correo.
+pub fn delete_checked() {
+    let in_trash: Vec<String> = read(|state| {
+        let Some(mail) = state.selected_mail() else { return Vec::new() };
+        let trash = services::folder_with_role(&mail.folders, FolderRole::Trash).map(|folder| folder.id.clone());
+        if trash.as_deref() != Some(state.selected_folder_id.as_str()) || state.unified_inbox {
+            return Vec::new();
+        }
+        state.checked.iter().filter(|(account, _)| *account == state.selected_account_id).map(|(_, id)| id.clone()).collect()
+    });
+    if !in_trash.is_empty() {
+        end_selection();
+        delete_messages(in_trash);
+        return;
+    }
+    if move_checked(FolderRole::Trash, "enviado(s) a la papelera") > 0 {
+        set_notice(Severity::Warning, "Alguna cuenta no tiene papelera: sus correos siguen donde estaban.");
+    }
+}
+
+pub fn junk_checked() {
+    if move_checked(FolderRole::Junk, "llevado(s) a No deseado") > 0 {
+        set_notice(Severity::Warning, "Alguna cuenta no tiene carpeta de correo no deseado.");
+    }
+}
+
+/// `None`: si alguno esta sin leer se marcan todos como leidos; si no, como no leidos.
+pub fn read_checked(flag: Option<bool>) {
+    forget_removal_mark();
+    let groups = checked_by_account();
+    let flag = flag.unwrap_or_else(|| read(|state| groups.iter().any(|(account, ids)| {
+        state.mail.get(&account.id).is_some_and(|mail| mail.messages.iter().any(|message| message.unread && ids.contains(&message.id)))
+    })));
+    end_selection();
+    for (account, ids) in groups {
+        set_account_messages_read(&account.id, ids, flag);
+    }
 }
 
 /// Clic en un mensaje: lo marca en modo seleccion; si no, lo abre.
@@ -2397,7 +2593,23 @@ pub fn toggle_selection_mode() {
 static LAST_TAP: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 /// Pulsar una fila. Devuelve la cuenta y el correo si ha sido un doble clic, para abrirlo aparte.
-pub fn activate_message(account_id: &str, message_id: &str) -> Option<(String, String)> {
+/// `shift` y `control` vienen del propio evento del clic: leer el teclado despues llega tarde.
+pub fn activate_message(account_id: &str, message_id: &str, shift: bool, control: bool) -> Option<(String, String)> {
+    match (shift, control) {
+        (true, _) => {
+            check_range(account_id, message_id);
+            return None;
+        }
+        (false, true) => {
+            toggle_check(account_id, message_id);
+            return None;
+        }
+        _ => {}
+    }
+    if read(|state| state.selection_mode) {
+        toggle_check(account_id, message_id);
+        return None;
+    }
     mail_search::bring_result(account_id, message_id);
     if !select_row_account(account_id, message_id) {
         return None;
@@ -2412,11 +2624,10 @@ pub fn activate_message(account_id: &str, message_id: &str) -> Option<(String, S
         *last = if double { None } else { Some((key, now)) };
         double
     };
-    let selection_mode = read(|state| state.selection_mode);
-    if double && !selection_mode {
+    if double {
         return Some((account_id.to_string(), message_id.to_string()));
     }
-    activate_single(message_id);
+    open_message(message_id);
     None
 }
 
@@ -2440,21 +2651,6 @@ fn double_click_time() -> Duration {
     // SAFETY: funcion sin parametros que solo lee la configuracion del usuario.
     let millis = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
     Duration::from_millis(u64::from(if millis == 0 { 500 } else { millis }))
-}
-
-fn activate_single(message_id: &str) {
-    let selection_mode = read(|state| state.selection_mode);
-    if selection_mode {
-        mutate(|state| {
-            if state.checked_message_ids.iter().any(|id| id == message_id) {
-                state.checked_message_ids.retain(|id| id != message_id);
-            } else {
-                state.checked_message_ids.push(message_id.to_string());
-            }
-        });
-    } else {
-        open_message(message_id);
-    }
 }
 
 fn open_message(message_id: &str) {
@@ -2858,23 +3054,24 @@ pub fn delete_messages(ids: Vec<String>) {
 }
 
 fn move_messages(ids: Vec<String>, target: MailFolder, done: &'static str) {
-    let staged = read(|state| {
-        let account = state.selected_account()?;
-        (state.offline || has_pending_move(state, &account.id, &ids)).then(|| account.clone())
-    });
-    if let Some(account) = staged {
+    if let Some(account) = read(|state| state.selected_account().cloned()) {
+        move_in_account(account, ids, target, done);
+    }
+}
+
+/// Como `move_messages`, en cualquier cuenta y no solo en la que se esta viendo.
+fn move_in_account(account: MailAccount, ids: Vec<String>, target: MailFolder, done: &'static str) {
+    // Llevar a No deseado, o sacar de ahi a la bandeja, ensena al filtro.
+    if let Some(spam) = read(|state| spam::on_move(state, &account.id, &ids, &target)) {
+        spam::learn(&account.id, &ids, spam);
+    }
+    if read(|state| state.offline || has_pending_move(state, &account.id, &ids)) {
         if MAIL_WRITER.get_or_init(start_mail_writer).send(MailWrite::Move(account, ids, target)).is_err() {
             set_notice(Severity::Error, "No se pudo iniciar el guardado del movimiento.");
         }
         return;
     }
-    let Some((account, removed)) = mutate(|state| {
-        let account = state.selected_account()?.clone();
-        let removed = state.take_messages(&account.id, &ids);
-        Some((account, removed))
-    }) else {
-        return;
-    };
+    let removed = mutate(|state| state.take_messages(&account.id, &ids));
     // El siguiente mensaje pasa a verse en el lector: necesita su cuerpo.
     load_selected_body();
     spawn("move", move || {
@@ -5433,15 +5630,28 @@ pub fn set_account_signature(account_id: &str, signature: String) {
 
 /// Mensajes a los que afecta un atajo: los marcados en modo seleccion o el abierto.
 pub fn shortcut_targets(state: &AppState) -> Vec<String> {
-    if state.selection_mode && !state.checked_message_ids.is_empty() {
-        return state.checked_message_ids.clone();
+    if state.selection_mode && !state.checked.is_empty() {
+        return state.checked.iter().filter(|(account, _)| *account == state.selected_account_id).map(|(_, id)| id.clone()).collect();
     }
     state.selected_message_id.iter().cloned().collect()
 }
 
 /// Atajos del correo, tanto desde la ventana como desde dentro de un mensaje. `key` en minusculas.
 pub fn handle_key(key: &str, shift: bool) {
+    // Con el briefing delante, Supr borraria un correo que no se ve.
+    if read(|state| state.briefing.open) {
+        return;
+    }
     let targets = read(shortcut_targets);
+    // Con varios marcados, de una o de varias cuentas.
+    if read(|state| state.selection_mode && !state.checked.is_empty() && state.query.is_empty() && state.people_query.is_empty()) {
+        match key {
+            "delete" => return delete_checked(),
+            "q" => return read_checked(Some(true)),
+            "u" => return read_checked(Some(false)),
+            _ => {}
+        }
+    }
     match key {
         "delete" if !targets.is_empty() => {
             // Con texto en el buscador, Supr edita esa busqueda: no debe borrar un correo.
@@ -5932,6 +6142,17 @@ mod tests {
     }
 
     #[test]
+    fn shift_click_takes_every_row_between_anchor_and_click() {
+        let row = |account: &str, id: &str| (account.to_string(), id.to_string());
+        let rows = vec![row("a", "1"), row("b", "1"), row("a", "2"), row("a", "3")];
+        assert_eq!(rows_between(&rows, Some(&row("a", "3")), &row("b", "1")), &rows[1..4], "hacia arriba");
+        assert_eq!(rows_between(&rows, Some(&row("a", "1")), &row("a", "2")), &rows[0..3], "entre cuentas");
+        assert_eq!(rows_between(&rows, None, &row("a", "2")), &rows[2..3]);
+        assert_eq!(rows_between(&rows, Some(&row("z", "9")), &row("a", "2")), &rows[2..3], "ancla perdida");
+        assert!(rows_between(&rows, None, &row("z", "9")).is_empty());
+    }
+
+    #[test]
     fn smart_views_filter_the_inbox_without_moving_messages() {
         use crate::intelligence::rules::Category;
         use crate::intelligence::smart_inbox::SmartEmailAnalysis;
@@ -5941,6 +6162,7 @@ mod tests {
         let mut account = std::collections::HashMap::new();
         account.insert("1".to_string(), invoice);
         Arc::make_mut(&mut state.smart.analyses).insert("a".to_string(), Arc::new(account));
+        state.settings.smart_inbox.outlook_tabs = false;
         assert_eq!(state.current_page().total_matches, 3, "Todos");
         state.smart.view = "documents".to_string();
         let page = state.current_page();

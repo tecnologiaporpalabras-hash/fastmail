@@ -102,74 +102,89 @@ fn chip(text: impl Into<String>) -> Element {
         .into()
 }
 
-/// Linea bajo la cabecera del mensaje: como se ha clasificado, por que, y como corregirlo.
-pub fn reader_line(state: &AppState) -> Element {
-    if !state.settings.smart_inbox.enabled {
-        return Element::Empty;
-    }
-    let Some((account, message)) = state.selected_account().zip(state.selected_message()) else { return Element::Empty };
-    let manual = state.manual_interest(account, message);
-    let (account_id, message_id) = (account.id.clone(), message.id.clone());
-    // En un lector estrecho los botones se quedan en su icono: con texto tapaban la clasificacion.
-    let compact = crate::layout::reader_width(state.settings.hide_folder_pane, state.settings.show_my_day) < 800.0;
-    let fit = |tool: fluent::Tool| if compact { tool.compact() } else { tool };
-    let interest_menu = fit(fluent::tool("\u{E734}", "Interés"))
-        .tooltip("Marca este mensaje para afinar Interesantes y Otros")
-        .text_menu(["Interesante", "No me interesa", "Quitar marca"].into_iter().map(menu_item).collect(), move |label: String| {
-            let value = match label.as_str() {
-                "Interesante" => Some(Interest::Interesting),
-                "No me interesa" => Some(Interest::Other),
-                "Quitar marca" => None,
-                _ => return,
-            };
-            interest::mark_message(&account_id, &message_id, value);
-        })
-        .build();
-    let Some(analysis) = state.selected_analysis() else { return interest_menu };
-    let mut chips: Vec<Element> = analysis.categories.iter().map(|category| chip(category.label())).collect();
+/// Etiquetas de la clasificacion, despues de `lead` (el boton de la conversacion). El porque va en
+/// su ayuda: como linea propia ocupaba sitio al correo en cada mensaje.
+pub fn reader_chips(state: &AppState, lead: Element) -> Element {
+    let Some(((account, message), analysis)) = state.selected_account().zip(state.selected_message())
+        .filter(|_| state.settings.smart_inbox.enabled)
+        .zip(state.selected_analysis())
+    else {
+        return lead;
+    };
+    let mut chips: Vec<Element> = vec![lead];
+    let colors = &state.settings.smart_inbox.tag_colors;
+    chips.extend(analysis.categories.iter().map(|category| {
+        crate::tag_colors::pill(category.label(), crate::tag_colors::color_for(colors, *category), 12.0, Thickness::xy(8.0, 2.0), 10.0).into()
+    }));
     chips.push(chip(analysis.status.label()));
     chips.push(chip(format!("Prioridad {}", analysis.priority.label().to_lowercase())));
-    if let Some(value) = manual {
+    if let Some(value) = state.manual_interest(account, message) {
         chips.push(chip(value.label()));
     } else if let Some(value) = state.learned_interest(account, message).filter(|value| *value == state.message_interest(account, message)) {
         chips.push(chip(format!("{} · sugerido", value.label())));
     }
+    let origin = match analysis.source {
+        Source::User => "por ti".to_string(),
+        Source::Rules => format!("por reglas, confianza orientativa {:.0} %", analysis.confidence * 100.0),
+        Source::LocalMl | Source::LocalLlm => "por un modelo local".to_string(),
+        Source::CloudLlm => "por un modelo remoto".to_string(),
+    };
+    border(hstack(chips).spacing(6.0))
+        .tooltip(format!("Clasificado {origin}. {}", analysis.reason()))
+        .vertical_alignment(VerticalAlignment::Center)
+        .into()
+}
 
-    let topic_menu = fit(fluent::tool("\u{E8EC}", "Tema"))
-        .tooltip("Corregir el tema de este correo")
-        .text_menu(
-            Category::ALL.iter().map(|category| menu_item(category.label())).collect(),
-            |label: String| {
-                if let Some(category) = Category::ALL.into_iter().find(|category| category.label() == label) {
-                    smart::correct_category(category);
-                }
-            },
-        )
-        .build();
-    let priority_menu = fit(fluent::tool("\u{E8C9}", "Prioridad"))
-        .tooltip("Corregir la prioridad de este correo")
-        .text_menu(
-            Priority::ALL.iter().map(|priority| menu_item(priority.label())).collect(),
-            |label: String| {
-                if let Some(priority) = Priority::ALL.into_iter().find(|priority| priority.label() == label) {
-                    smart::correct_priority(priority);
-                }
-            },
-        )
-        .build();
-    const SENDER_ITEMS: [&str; 7] = [
-        "Remitente VIP",
-        "Nunca requiere respuesta",
-        "Este remitente es cliente",
-        "Este remitente es proveedor",
-        "Todo su dominio es cliente",
-        "Todo su dominio es proveedor",
-        "Autoarchivar próximos correos…",
-    ];
-    let sender_menu = fit(fluent::tool("\u{E77B}", "Remitente"))
-        .tooltip("Aprender de este remitente: se aplica a todo lo que envíe, también a lo ya recibido")
-        .text_menu(SENDER_ITEMS.iter().map(|item| menu_item(*item)).collect(), |label: String| {
+const SENDER_ITEMS: [&str; 7] = [
+    "Remitente VIP",
+    "Nunca requiere respuesta",
+    "Este remitente es cliente",
+    "Este remitente es proveedor",
+    "Todo su dominio es cliente",
+    "Todo su dominio es proveedor",
+    "Autoarchivar próximos correos…",
+];
+
+fn submenu(text: &str, items: impl IntoIterator<Item = String>) -> MenuItemDef {
+    MenuItemDef::SubItem { text: text.into(), children: items.into_iter().map(menu_item).collect() }
+}
+
+/// Un solo boton (una etiqueta) con las correcciones (interes, tema, prioridad, remitente): con cuatro
+/// desplegables a la vista la cabecera ocupaba una fila mas.
+pub fn reader_menu(state: &AppState) -> Element {
+    let Some((account, message)) = state.selected_account().zip(state.selected_message()).filter(|_| state.settings.smart_inbox.enabled)
+    else {
+        return Element::Empty;
+    };
+    let (account_id, message_id) = (account.id.clone(), message.id.clone());
+    let analysis = state.selected_analysis();
+    let interest_items = if state.settings.smart_inbox.outlook_tabs {
+        ["Llevar a Prioritarios", "Llevar a Otros", "Quitar marca"]
+    } else {
+        ["Interesante", "No me interesa", "Quitar marca"]
+    };
+    let mut items = vec![submenu("Interés", interest_items.map(String::from))];
+    if let Some(analysis) = analysis {
+        items.push(submenu("Tema", Category::ALL.iter().map(|category| category.label().to_string())));
+        items.push(submenu("Prioridad", Priority::ALL.iter().map(|priority| priority.label().to_string())));
+        items.push(submenu("Remitente", SENDER_ITEMS.map(String::from)));
+        if analysis.manually_overridden {
+            items.push(MenuItemDef::Separator);
+            items.push(menu_item("Deshacer corrección"));
+        }
+    }
+    if state.settings.smart_inbox.spam_filter && crate::store::scam::junk_folder(state, &account.id, message).is_some() {
+        items.push(MenuItemDef::Separator);
+        items.push(menu_item("Es correo no deseado"));
+    }
+    fluent::icon_tool("\u{E8EC}", "Clasificación: corregirla o aprender de este remitente")
+        .text_menu(items, move |label: String| {
             match label.as_str() {
+                "Interesante" | "Llevar a Prioritarios" => interest::mark_message(&account_id, &message_id, Some(Interest::Interesting)),
+                "No me interesa" | "Llevar a Otros" => interest::mark_message(&account_id, &message_id, Some(Interest::Other)),
+                "Quitar marca" => interest::mark_message(&account_id, &message_id, None),
+                "Deshacer corrección" => smart::reset_correction(),
+                "Es correo no deseado" => crate::store::spam::is_spam(&account_id, &message_id),
                 "Remitente VIP" => smart::prefer_sender(SenderRule::Vip, false),
                 "Nunca requiere respuesta" => smart::prefer_sender(SenderRule::NoReply, false),
                 "Este remitente es cliente" => smart::prefer_sender(SenderRule::Category(Category::Clientes), false),
@@ -177,38 +192,19 @@ pub fn reader_line(state: &AppState) -> Element {
                 "Todo su dominio es cliente" => smart::prefer_sender(SenderRule::Category(Category::Clientes), true),
                 "Todo su dominio es proveedor" => smart::prefer_sender(SenderRule::Category(Category::Proveedores), true),
                 "Autoarchivar próximos correos…" => interest::request_archive_rule(),
-                _ => {}
+                other => {
+                    if let Some(category) = Category::ALL.into_iter().find(|category| category.label() == other) {
+                        smart::correct_category(category);
+                    } else if let Some(priority) = Priority::ALL.into_iter().find(|priority| priority.label() == other) {
+                        smart::correct_priority(priority);
+                    }
+                }
             }
         })
-        .build();
-    let undo: Element = if analysis.manually_overridden {
-        fit(fluent::tool("\u{E7A7}", "Deshacer corrección")).on_click(smart::reset_correction).build()
-    } else {
-        Element::Empty
-    };
-
-    let origin = match analysis.source {
-        Source::User => "por ti".to_string(),
-        Source::Rules => format!("por reglas, confianza orientativa {:.0} %", analysis.confidence * 100.0),
-        Source::LocalMl | Source::LocalLlm => "por un modelo local".to_string(),
-        Source::CloudLlm => "por un modelo remoto".to_string(),
-    };
-    vstack((
-        grid((
-            hstack(chips).spacing(6.0).vertical_alignment(VerticalAlignment::Center),
-            // Con clave: quitar un hijo junto a botones con menú falla en windows-reactor (E_BOUNDS),
-            // así que la barra se monta de nuevo cuando aparece o desaparece «Deshacer».
-            hstack((interest_menu, topic_menu, priority_menu, sender_menu, undo))
-                .spacing(2.0)
-                .with_key(format!("correccion:{}:{compact}", analysis.manually_overridden))
-                .grid_column(1),
-        ))
-        .columns([GridLength::Star(1.0), GridLength::Auto])
-        .column_spacing(8.0),
-        note(format!("Clasificado {origin}. {}", analysis.reason())),
-    ))
-    .spacing(4.0)
-    .into()
+        .without_arrow()
+        .build()
+        // El menu cambia con «Deshacer»: se monta de nuevo en lugar de quitar hijos (E_BOUNDS).
+        .with_key(format!("clasificar:{}:{}", analysis.is_some(), analysis.is_some_and(|analysis| analysis.manually_overridden)))
 }
 
 pub fn archive_rule_dialog(state: &AppState) -> Element {
@@ -223,6 +219,47 @@ pub fn archive_rule_dialog(state: &AppState) -> Element {
         .into()
 }
 
+/// Un desplegable de color por tema, con la etiqueta tal como se vera, en dos columnas.
+fn tag_color_editor(smart: &crate::intelligence::smart_inbox::views::SmartInboxSettings) -> Element {
+    use crate::tag_colors::{SWATCHES, color_for, index_for, pill};
+
+    let cell = |category: Category| -> Element {
+        let index = index_for(&smart.tag_colors, category);
+        grid((
+            pill(category.label(), color_for(&smart.tag_colors, category), 12.0, Thickness::xy(8.0, 2.0), 10.0)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .vertical_alignment(VerticalAlignment::Center),
+            ComboBox::new(SWATCHES.iter().map(|(_, name, _)| *name))
+                .selected_index(index as i32)
+                .on_selection_changed(move |index: i32| {
+                    if let Some((id, _, _)) = usize::try_from(index).ok().and_then(|index| SWATCHES.get(index)) {
+                        smart::set_tag_color(category, id);
+                    }
+                })
+                .width(130.0)
+                .grid_column(1),
+        ))
+        .columns([GridLength::Pixel(120.0), GridLength::Auto])
+        .column_spacing(8.0)
+        .with_key(format!("color-{}-{index}", category.key()))
+        .into()
+    };
+    let categories: Vec<Category> = Category::ALL.into_iter().filter(|category| *category != Category::Otros).collect();
+    let mut rows: Vec<Element> = vec![
+        text_block("Colores de las etiquetas").semibold().margin(Thickness { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }).into(),
+        note("El color con el que se ve cada tema en la lista de correos y en el correo abierto.").into(),
+    ];
+    for pair in categories.chunks(2) {
+        let left = cell(pair[0]);
+        let right = pair.get(1).map(|category| cell(*category)).unwrap_or(Element::Empty);
+        rows.push(hstack((left, right)).spacing(24.0).into());
+    }
+    if !smart.tag_colors.is_empty() {
+        rows.push(button("Volver a los colores de siempre").on_click(smart::reset_tag_colors).into());
+    }
+    vstack(rows).spacing(6.0).into()
+}
+
 pub fn settings_card(state: &AppState) -> Element {
     let smart = &state.settings.smart_inbox;
     let mut rows: Vec<Element> = vec![
@@ -234,11 +271,33 @@ pub fn settings_card(state: &AppState) -> Element {
     if !smart.enabled {
         return card(vstack(rows).spacing(8.0)).into();
     }
-    rows.push(ToggleSwitch::new(smart.start_with_interesting).header("Empezar en Interesantes")
-        .on_toggled(interest::set_default).into());
-    rows.push(text_block("Pestañas").semibold().margin(Thickness { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }).into());
+    let (spam, good) = crate::store::spam::examples();
+    rows.push(ToggleSwitch::new(smart.spam_filter).header("Filtro de correo no deseado que aprende")
+        .on_toggled(crate::store::spam::set_enabled).into());
+    rows.push(note(if smart.spam_filter {
+        format!("Aprende cuando llevas un correo a No deseado o lo sacas de ahí. Solo mueve el correo nuevo que se parece mucho a lo que has marcado, y nunca el de alguien a quien has escrito. Ha aprendido de {spam} correos no deseados y {good} buenos.")
+    } else {
+        "Desactivado: no aprende ni mueve nada.".to_string()
+    }).into());
+    if spam + good > 0 {
+        rows.push(button("Olvidar lo aprendido por el filtro").on_click(crate::store::spam::forget).into());
+    }
+    rows.push(tag_color_editor(smart));
+    rows.push(
+        ToggleSwitch::new(smart.outlook_tabs)
+            .header("Solo Prioritarios y Otros, como en Outlook")
+            .on_toggled(smart::set_outlook_tabs)
+            .into(),
+    );
+    if smart.outlook_tabs {
+        rows.push(note("Desactívalo para ver también Todos, Requieren respuesta, Clientes, Documentos y tus vistas personalizadas.").into());
+    } else {
+        rows.push(ToggleSwitch::new(smart.start_with_interesting).header("Empezar en Interesantes")
+            .on_toggled(interest::set_default).into());
+        rows.push(text_block("Pestañas").semibold().margin(Thickness { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }).into());
+    }
     let last = smart.views.len().saturating_sub(1);
-    for (index, view) in smart.views.iter().enumerate() {
+    for (index, view) in smart.views.iter().enumerate().filter(|_| !smart.outlook_tabs) {
         let id = view.id.clone();
         let fixed = view.id == "all";
         rows.push(
@@ -278,7 +337,9 @@ pub fn settings_card(state: &AppState) -> Element {
             rows.push(custom_view_filter(view));
         }
     }
-    rows.push(button("Añadir vista personalizada").on_click(smart::add_view).into());
+    if !smart.outlook_tabs {
+        rows.push(button("Añadir vista personalizada").on_click(smart::add_view).into());
+    }
 
     rows.push(text_block("Lo aprendido").semibold().margin(Thickness { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }).into());
     let marked: usize = state.smart.feedback.values().map(|feedback| feedback.len()).sum();

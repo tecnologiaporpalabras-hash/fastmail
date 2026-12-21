@@ -742,6 +742,7 @@ mod tests {
                     unread: index % 4 == 0,
                     has_attachments: index % 5 == 2,
                     flagged: index % 9 == 4,
+                    bulk: index % 6 == 4,
                     ..MailMessage::default()
                 }
             }).collect();

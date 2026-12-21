@@ -3642,6 +3642,11 @@ fn pointer_event_info(
         info.window_y = pos.y as f64;
     }
 
+    if let Ok(modifiers) = args.KeyModifiers() {
+        info.is_shift_pressed = modifiers.0 & bindings::VirtualKeyModifiers::Shift.0 != 0;
+        info.is_control_pressed = modifiers.0 & bindings::VirtualKeyModifiers::Control.0 != 0;
+    }
+
     info
 }
 

@@ -2,6 +2,7 @@
 
 mod ai_views;
 mod backdrop;
+mod briefing_view;
 mod calendar_views;
 mod connectors;
 mod digest_view;
@@ -15,6 +16,7 @@ mod menu_bindings;
 mod model;
 mod native;
 mod chrome;
+mod codes;
 mod fluent;
 mod notify;
 mod perf;
@@ -27,6 +29,7 @@ mod quick_add;
 mod scam;
 mod services;
 mod smart_views;
+mod tag_colors;
 mod smart_db;
 mod storage;
 mod store;
@@ -164,6 +167,7 @@ fn app(cx: &mut RenderCx) -> Element {
         logo,
         navigation.grid_row(1),
         chrome::search_layer(&state).grid_row(1),
+        briefing_view::layer(&state).grid_row(1),
     ))
         .rows([GridLength::Auto, GridLength::Star(1.0)])
         .into()
@@ -369,7 +373,12 @@ thread_local! {
     // Reactor compara los atajos por identidad: creados en cada render, se reinstalarian siempre.
     static MAIL_KEYS: Vec<KeyboardAccelerator> = mail_shortcuts();
     static COMPOSE_KEYS: Vec<KeyboardAccelerator> =
-        vec![KeyboardAccelerator::new(VirtualKey::Enter, VirtualKeyModifiers::Control, webhost::send)];
+        vec![KeyboardAccelerator::new(VirtualKey::Enter, VirtualKeyModifiers::Control, || {
+            // Con el briefing delante no se envia un correo que no se ve.
+            if !store::read_state(|state| state.briefing.open) {
+                webhost::send();
+            }
+        })];
 }
 
 thread_local! {
@@ -1044,23 +1053,34 @@ fn list_commands(state: &AppState) -> Element {
         return Element::Empty;
     }
 
-    let has_selection = !state.checked_message_ids.is_empty();
-    let archive_ids = state.checked_message_ids.clone();
-    let delete_ids = state.checked_message_ids.clone();
-    let read_ids = state.checked_message_ids.clone();
-    hstack((
-        button("Archivar")
-            .enabled(has_selection)
-            .on_click(move || store::archive_messages(archive_ids.clone())),
-        button("Eliminar")
-            .enabled(has_selection)
-            .on_click(move || store::delete_messages(delete_ids.clone())),
-        button("Leído/no leído")
-            .enabled(has_selection)
-            .on_click(move || store::toggle_read(read_ids.clone())),
-        button("Cancelar").on_click(store::toggle_selection_mode),
+    let count = state.checked.len();
+    let has_selection = count > 0;
+    let label = match count {
+        0 => "Pulsa correos o el título de un día".to_string(),
+        1 => "1 marcado".to_string(),
+        count => format!("{count} marcados"),
+    };
+    // Solo iconos, con su nombre en la ayuda: con texto no cabian en una lista estrecha.
+    let action = |glyph: &str, name: &str| fluent::icon_tool(glyph, name).enabled(has_selection);
+    grid((
+        text_block(label)
+            .font_size(12.0)
+            .foreground(ThemeRef::SecondaryText)
+            .vertical_alignment(VerticalAlignment::Center)
+            .tooltip("Pulsa correos, o el título de un día, para marcarlos. Mayús+clic marca un tramo y Ctrl+clic, uno suelto."),
+        hstack((
+            action("\u{E7B8}", "Archivar").on_click(store::archive_checked).build(),
+            action("\u{E74D}", "Eliminar").on_click(store::delete_checked).build(),
+            action("\u{E8C3}", "Leído/no leído").on_click(|| store::read_checked(None)).build(),
+            action("\u{E8F8}", "Es correo no deseado").on_click(store::junk_checked).build(),
+            fluent::icon_tool("\u{E711}", "Dejar de seleccionar").on_click(store::toggle_selection_mode).build(),
+        ))
+        .spacing(2.0)
+        .with_key(format!("acciones:{has_selection}"))
+        .grid_column(1),
     ))
-    .spacing(6.0)
+    .columns([GridLength::Star(1.0), GridLength::Auto])
+    .column_spacing(8.0)
     .into()
 }
 
@@ -1127,6 +1147,13 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
     // responder a los clics. Un correo repetido se muestra una vez y cada cabecera lleva su numero.
     let mut seen = std::collections::HashSet::new();
     let mut headers = 0_usize;
+    // Correos de cada dia, para marcarlos todos al pulsar su titulo.
+    let mut day_rows: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
+    if by_date {
+        for &(account_id, message) in messages {
+            day_rows.entry(date_group(message.date_epoch, now)).or_default().push((account_id.to_string(), message.id.clone()));
+        }
+    }
     for &(account_id, message) in messages {
         if !seen.insert(store::body_key(account_id, &message.id)) {
             continue;
@@ -1136,11 +1163,27 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
         let group = date_group(message.date_epoch, now);
         // Los grupos por dia solo tienen sentido si la lista va por fecha.
         if by_date && group != current_group {
+            let members = day_rows.get(&group).cloned().unwrap_or_default();
+            let all = !members.is_empty() && members.iter().all(|row| state.checked.contains(row));
+            let mark: Element = if state.selection_mode {
+                glyph(if all { "\u{E73A}" } else { "\u{E739}" }, 14.0)
+                    .foreground(if all { BrushBinding::from(ThemeRef::Accent) } else { BrushBinding::from(ThemeRef::SecondaryText) })
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1)
+                    .into()
+            } else {
+                Element::Empty
+            };
             rows.push(
-                border(text_block(group.clone()).font_size(12.0).semibold())
+                border(
+                    grid((text_block(group.clone()).font_size(12.0).semibold(), mark))
+                        .columns([GridLength::Star(1.0), GridLength::Auto]),
+                )
                     .padding(Thickness::xy(12.0, 4.0))
                     .background(ThemeRef::ControlFillSecondary)
-                    .with_key(format!("grupo:{headers}:{group}"))
+                    .tooltip(format!("Pulsa para marcar los correos de «{group}»"))
+                    .on_tapped(move || store::check_group(members.clone()))
+                    .with_key(format!("grupo:{headers}:{group}:{}:{all}", state.selection_mode))
                     .into(),
             );
             current_group = group;
@@ -1150,7 +1193,7 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
             message: message.clone(),
             date: format_list_date(message.date_epoch, now),
             is_selected: state.selected_account_id == account_id && state.selected_message_id.as_ref() == Some(&message.id),
-            is_checked: state.checked_message_ids.contains(&message.id),
+            is_checked: state.checked.iter().any(|(account, id)| account == account_id && *id == message.id),
             selection_mode: state.selection_mode,
             color,
             swipe_left: state.settings.swipe_left,
@@ -1183,6 +1226,11 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
                 None
             },
             menu: mail_menu::RowMenu::new(state, account_id, message),
+            topic: state.settings.smart_inbox.enabled
+                .then(|| state.analysis_for(account_id, &message.id))
+                .flatten()
+                .and_then(|analysis| analysis.categories.iter().find(|category| **category != intelligence::rules::Category::Otros))
+                .map(|category| (category.label().to_string(), tag_colors::color_for(&state.settings.smart_inbox.tag_colors, *category))),
         };
         // Con clave, al eliminar un correo las demas filas conservan su estado.
         rows.push(border(memo(MailRow, props)).with_key(store::body_key(account_id, &message.id)).into());
@@ -1289,6 +1337,8 @@ struct MailRowProps {
     /// Icono y explicacion de la bandeja inteligente (prioridad alta o requiere respuesta).
     smart_mark: Option<(String, String)>,
     menu: Option<mail_menu::RowMenu>,
+    /// Tema de la bandeja inteligente (Pedido, Newsletter…) y su color, como etiqueta junto al remitente.
+    topic: Option<(String, Option<(u8, u8, u8)>)>,
 }
 
 /// Fila de la lista. Es un componente para que mover el dedo solo vuelva a dibujar esta fila.
@@ -1354,7 +1404,7 @@ impl Component<MailRowProps> for MailRow {
                 set_offset.call(0.0);
                 match end {
                     Some(SwipeEnd::Tap) => {
-                        if let Some((account_id, message_id)) = store::activate_message(&account_id, &id) {
+                        if let Some((account_id, message_id)) = store::activate_message(&account_id, &id, info.is_shift_pressed, info.is_control_pressed) {
                             popout::open_message_window(&account_id, &message_id);
                         }
                     }
@@ -1442,8 +1492,21 @@ impl Component<MailRowProps> for MailRow {
         }
         let sender_name = sender_display_name(&message.sender);
         let sender_room = room - 28.0 - 19.0 * marks.len() as f64;
-        let sender = line(layout::clip(&sender_name, sender_room, if message.unread { 15.0 } else { 14.3 })).font_size(14.0);
+        let sender_factor = if message.unread { 15.0 } else { 14.3 };
+        let sender_text = layout::clip(&sender_name, sender_room, sender_factor);
+        let spare = sender_room - layout::text_width(&sender_text, sender_factor);
+        let sender = line(sender_text).font_size(14.0);
         let sender = if message.unread { sender.semibold() } else { sender };
+        // La etiqueta solo sale si cabe entera junto al nombre: nunca recorta el remitente.
+        let topic: Element = match &props.topic {
+            Some((topic, color)) if spare >= layout::text_width(topic, 11.0) + 22.0 => {
+                tag_colors::pill(topic.clone(), *color, 10.5, Thickness::xy(6.0, 0.0), 8.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into()
+            }
+            _ => Element::Empty,
+        };
+        let sender = hstack((sender, topic)).spacing(6.0);
         // Al seleccionar varios, la casilla ocupa el sitio del avatar, como en el nuevo Outlook.
         let portrait: Element = if selection_mode {
             let (icon, brush) = if props.is_checked {
@@ -1730,6 +1793,26 @@ fn reading_pane(state: &AppState) -> Element {
         }
         _ => Element::Empty,
     };
+    // La clasificacion va a la derecha de «Para» si cabe; si no, debajo.
+    let recipients_text = text_block(recipients.join("  |  "))
+        .font_size(12.0)
+        .foreground(ThemeRef::SecondaryText)
+        .wrap()
+        .selectable()
+        .vertical_alignment(VerticalAlignment::Center);
+    let chips = smart_views::reader_chips(state, Element::Empty);
+    let wide = layout::reader_width(state.settings.hide_folder_pane, state.settings.show_my_day) >= 760.0;
+    let (recipients_row, chips_row): (Element, Element) = if wide {
+        (
+            grid((recipients_text, border(chips).horizontal_alignment(HorizontalAlignment::Right).grid_column(1)))
+                .columns([GridLength::Star(1.0), GridLength::Auto])
+                .column_spacing(12.0)
+                .into(),
+            Element::Empty,
+        )
+    } else {
+        (recipients_text.into(), chips)
+    };
     content_layout(
         body_area,
         vstack((
@@ -1742,43 +1825,54 @@ fn reading_pane(state: &AppState) -> Element {
                     sender_avatar(
                         &sender_display_name(&message.sender),
                         state.photo_for(crate::model::recipient_address(&message.sender)),
-                        42.0,
+                        36.0,
                     ),
                 ),
+                // Remitente y fecha en una linea, como en Outlook: la cabecera deja sitio al correo.
                 vstack((
-                    text_block(message.subject.clone())
-                        .font_size(20.0)
-                        .semibold()
-                        .wrap()
-                        .selectable(),
-                    person_hover_target(
-                        &message.sender,
-                        text_block(message.sender.clone()).font_size(13.0).wrap().into(),
-                    ),
-                    text_block(recipients.join("  |  "))
-                        .font_size(12.0)
-                        .foreground(ThemeRef::SecondaryText)
-                        .wrap()
-                        .selectable(),
-                    text_block(format_full_date(message.date_epoch))
-                        .font_size(12.0)
-                        .foreground(ThemeRef::TertiaryText),
+                    grid((
+                        text_block(message.subject.clone())
+                            .font_size(18.0)
+                            .semibold()
+                            .wrap()
+                            .selectable(),
+                        hstack((thread_button(state), smart_views::reader_menu(state)))
+                            .spacing(2.0)
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .grid_column(1),
+                    ))
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(8.0),
+                    grid((
+                        person_hover_target(
+                            &message.sender,
+                            text_block(message.sender.clone()).font_size(13.0).wrap().into(),
+                        ),
+                        text_block(format_full_date(message.date_epoch))
+                            .font_size(12.0)
+                            .foreground(ThemeRef::TertiaryText)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1),
+                    ))
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(12.0),
+                    recipients_row,
+                    chips_row,
                 ))
-                .spacing(3.0)
+                .spacing(2.0)
                 .grid_column(1),
             ))
             .columns([GridLength::Auto, GridLength::Star(1.0)])
-            .column_spacing(12.0),
-            divider(),
+            .column_spacing(10.0),
             scam_bar(state, &state.selected_account_id, message),
-            thread_bar(state),
-            smart_views::reader_line(state),
+            junk_bar(state, &state.selected_account_id, message),
+            thread_details(state),
             ai_views::insight_card(state),
             ai_views::reply_card(state),
             body_top,
         ))
-        .spacing(10.0)
-        .padding(Thickness::uniform(16.0))
+        .spacing(6.0)
+        .padding(Thickness { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0 })
         // Clave propia: al cerrar el redactor la cabecera se sustituye entera en lugar de
         // reaprovechar la suya, que dejaba a la vista los campos De, Para y Asunto.
         .with_key("reader-header")
@@ -1805,26 +1899,32 @@ fn external_mail_reader(message: &MailMessage, body: &model::MessageBody) -> Ele
     scroll_viewer(vstack(rows).spacing(10.0).padding(Thickness::uniform(16.0))).into()
 }
 
-fn thread_bar(state: &AppState) -> Element {
+fn can_load_thread(state: &AppState) -> bool {
+    !state.offline
+        && state.selected_account().zip(state.selected_message())
+            .is_some_and(|(account, message)| store::threads::can_load(account.provider, message))
+}
+
+/// Boton que abre la lista de la conversacion. Vacio si no hay conversacion que mostrar.
+fn thread_button(state: &AppState) -> Element {
+    let count = state.selected_thread().len();
+    if count < 2 && !can_load_thread(state) {
+        return Element::Empty;
+    }
+    // Icono de conversacion junto al de la clasificacion; el numero dice cuantos mensajes tiene.
+    let tooltip = if count < 2 { "Conversación".to_string() } else { format!("Conversación · {count} mensajes") };
+    let tool = if count < 2 { fluent::icon_tool("\u{E8F2}", &tooltip) } else { fluent::tool("\u{E8F2}", count.to_string()).tooltip(tooltip) };
+    tool.checked(state.thread_open).on_click(store::toggle_thread).build().with_key(format!("conversacion:{}", state.thread_open))
+}
+
+/// Mensajes de la conversacion y busqueda en el servidor, con la conversacion abierta.
+fn thread_details(state: &AppState) -> Element {
     use store::threads::{self, ThreadStatus};
 
     let thread = state.selected_thread();
-    let can_load = !state.offline
-        && state.selected_account().zip(state.selected_message())
-            .is_some_and(|(account, message)| threads::can_load(account.provider, message));
-    if thread.len() < 2 && !can_load {
+    let can_load = can_load_thread(state);
+    if !state.thread_open || (thread.len() < 2 && !can_load) {
         return Element::Empty;
-    }
-    let label = if thread.len() < 2 {
-        "Conversación".to_string()
-    } else {
-        format!("Conversación · {} mensajes", thread.len())
-    };
-    let header = button(label)
-        .subtle()
-        .on_click(store::toggle_thread);
-    if !state.thread_open {
-        return vstack((header, Element::Empty, Element::Empty, Element::Empty)).into();
     }
     let now = Local::now();
     let folders = state.selected_mail().map(|mail| mail.folders.as_slice()).unwrap_or_default();
@@ -1867,7 +1967,7 @@ fn thread_bar(state: &AppState) -> Element {
     let refresh: Element = if let Some(action) = action.filter(|_| can_load) {
         button(action).subtle().on_click(|| threads::load(true)).into()
     } else { Element::Empty };
-    vstack((header, history, feedback, refresh)).into()
+    vstack((history, feedback, refresh)).into()
 }
 
 const REACTIONS: [(&str, &str); 6] = [
@@ -2202,6 +2302,35 @@ fn content_grid(body: Element, header: Element, overlay: Element, footer: Elemen
     ))
     .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
     .background(ThemeRef::LayerFill)
+}
+
+/// En Correo no deseado: por que esta ahi y como sacarlo, que tambien ensena al filtro.
+fn junk_bar(state: &AppState, account_id: &str, message: &MailMessage) -> Element {
+    let in_junk = state.mail.get(account_id)
+        .and_then(|mail| services::folder_with_role(&mail.folders, model::FolderRole::Junk))
+        .is_some_and(|junk| junk.id == message.display_folder());
+    if !in_junk {
+        return Element::Empty;
+    }
+    let text = if store::spam::was_filtered(account_id, &message.id) {
+        "El filtro lo trajo aquí porque se parece a lo que has llevado a No deseado."
+    } else {
+        "Está en Correo no deseado."
+    };
+    let (account, id) = (account_id.to_string(), message.id.clone());
+    border(
+        grid((
+            text_block(text).font_size(12.0).wrap().vertical_alignment(VerticalAlignment::Center),
+            border(fluent::tool("\u{E8FB}", "No es correo no deseado").on_click(move || store::spam::not_spam(&account, &id)).build())
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(1),
+        ))
+        .columns([GridLength::Star(1.0), GridLength::Auto])
+        .column_spacing(8.0),
+    )
+    .padding(Thickness::xy(12.0, 4.0))
+    .background(ThemeRef::ControlFillSecondary)
+    .into()
 }
 
 /// Aviso de estafa sobre el correo, con sus motivos y lo que se puede hacer.
@@ -4910,7 +5039,7 @@ fn settings_view(state: &AppState) -> Element {
             card(
                 vstack((
                     text_block("Atajos de teclado").semibold(),
-                    text_block("Flechas arriba y abajo: correo anterior y siguiente (también Ctrl+, y Ctrl+.)  |  Supr: eliminar  |  Insert: marcar para seguimiento  |  Ctrl+N: nuevo correo  |  Ctrl+R: responder  |  Ctrl+Mayús+R: responder a todos  |  Ctrl+F: reenviar  |  Ctrl+Q: marcar como leído  |  Ctrl+U: marcar como no leído  |  F5: actualizar  |  Ctrl+Intro: enviar")
+                    text_block("Flechas arriba y abajo: correo anterior y siguiente (también Ctrl+, y Ctrl+.)  |  Supr: eliminar  |  Insert: marcar para seguimiento  |  Ctrl+N: nuevo correo  |  Ctrl+R: responder  |  Ctrl+Mayús+R: responder a todos  |  Ctrl+F: reenviar  |  Ctrl+Q: marcar como leído  |  Ctrl+U: marcar como no leído  |  Mayús+clic: marcar varios seguidos  |  Ctrl+clic: marcar o desmarcar uno  |  F5: actualizar  |  Ctrl+Intro: enviar")
                         .foreground(ThemeRef::SecondaryText)
                         .wrap(),
                 ))
@@ -4950,7 +5079,7 @@ fn settings_view(state: &AppState) -> Element {
             setting_card(
                 "\u{E715}",
                 "Correo nuevo",
-                "Avisa cuando llega correo a la bandeja de entrada.",
+                "Avisa cuando llega correo a la bandeja de entrada. Si trae un código de verificación, el aviso tiene un botón para copiarlo.",
                 ToggleSwitch::new(state.settings.notify_mail).on_toggled(store::set_notify_mail),
             ),
             setting_card(
@@ -4958,6 +5087,12 @@ fn settings_view(state: &AppState) -> Element {
                 "Citas y tareas",
                 "Recuerda las citas 15 minutos antes y las tareas que vencen hoy.",
                 ToggleSwitch::new(state.settings.notify_reminders).on_toggled(store::set_notify_reminders),
+            ),
+            setting_card(
+                icons::TODAY,
+                "Briefing diario",
+                "Agenda, correos por responder y avisos del día, la primera vez que abres la app desde esa hora. Si ya está abierta, te llega un aviso de Windows.",
+                briefing_view::settings_control(state),
             ),
             setting_card(
                 "\u{E767}",

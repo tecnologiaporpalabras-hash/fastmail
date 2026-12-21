@@ -11,6 +11,12 @@ use crate::model::{CalendarEvent, MailMessage, TaskItem};
 pub const EVENT_LEAD_SECS: i64 = 15 * 60;
 /// Hora a partir de la cual se recuerdan las tareas del dia (solo tienen fecha, no hora).
 pub const TASKS_HOUR: u32 = 9;
+/// Grupo del aviso del briefing: pulsarlo abre el panel.
+pub const BRIEFING_GROUP: &str = "briefing";
+/// Lo que Windows devuelve al pulsar el boton de copiar. El codigo no viaja en el aviso.
+const COPY_CODE: &str = "copiar-codigo";
+/// Avisos con boton que siguen respondiendo a la vez.
+const KEPT_TOASTS: usize = 12;
 /// Identidad con la que se muestran los avisos cuando la app no esta instalada como paquete.
 const DESKTOP_AUMID: &str = "Luskao.PulseMail.Escritorio";
 
@@ -18,13 +24,15 @@ const DESKTOP_AUMID: &str = "Luskao.PulseMail.Escritorio";
 
 /// Mensajes de la pagina recien descargada que no estaban antes y merecen aviso: sin leer, de la
 /// bandeja prioritaria y no mas antiguos que lo ya visto. Sin nada conocido (primera vez que se
-/// sincroniza la cuenta) no se avisa de nada: seria todo el buzon.
+/// sincroniza la cuenta) no se avisa de nada: seria todo el buzon. Los que hablan de un codigo de
+/// verificacion entran tambien desde «Otros», que es donde Outlook suele dejarlos.
 pub fn new_mail<'a>(known: &HashSet<String>, newest_known: i64, page: &'a [MailMessage]) -> Vec<&'a MailMessage> {
     if known.is_empty() {
         return Vec::new();
     }
     page.iter()
-        .filter(|message| message.unread && message.category != "other" && !known.contains(&message.id))
+        .filter(|message| message.unread && !known.contains(&message.id))
+        .filter(|message| message.category != "other" || crate::codes::mentions_code(message))
         // Unos minutos de margen: los relojes de los servidores no siempre coinciden.
         .filter(|message| message.date_epoch >= newest_known - 300)
         .collect()
@@ -58,6 +66,8 @@ pub struct Toast {
     pub tag: String,
     pub group: &'static str,
     pub sound: &'static str,
+    /// Codigo de verificacion que se copia con un boton del aviso.
+    pub code: Option<String>,
 }
 
 fn sender_label(sender: &str) -> String {
@@ -74,6 +84,7 @@ pub fn mail_toast(account: &str, messages: &[&MailMessage]) -> Option<Toast> {
             tag: first.id.chars().rev().take(60).collect(),
             group: "correo",
             sound: "ms-winsoundevent:Notification.Mail",
+            code: None,
         }
     } else {
         let mut lines: Vec<String> = messages
@@ -91,9 +102,22 @@ pub fn mail_toast(account: &str, messages: &[&MailMessage]) -> Option<Toast> {
             tag: format!("varios-{}", first.id.chars().rev().take(50).collect::<String>()),
             group: "correo",
             sound: "ms-winsoundevent:Notification.Mail",
+            code: None,
         }
     };
     Some(toast)
+}
+
+/// Aviso propio de un correo con codigo: agrupado con otros se perderia el boton.
+pub fn code_toast(message: &MailMessage, code: String) -> Toast {
+    Toast {
+        title: sender_label(&message.sender),
+        lines: vec![message.subject.clone(), message.preview.clone()],
+        tag: message.id.chars().rev().take(60).collect(),
+        group: "correo",
+        sound: "ms-winsoundevent:Notification.Mail",
+        code: Some(code),
+    }
 }
 
 pub fn event_toast(event: &CalendarEvent, now: i64) -> Toast {
@@ -112,6 +136,7 @@ pub fn event_toast(event: &CalendarEvent, now: i64) -> Toast {
         tag: event_key(event).chars().rev().take(60).collect(),
         group: "calendario",
         sound: "ms-winsoundevent:Notification.Reminder",
+        code: None,
     }
 }
 
@@ -130,7 +155,7 @@ pub fn tasks_toast(tasks: &[&TaskItem], today: chrono::NaiveDate) -> Option<Toas
         lines.push(format!("y {} más", tasks.len() - 2));
     }
     let _ = first;
-    Some(Toast { title, lines, tag: format!("tareas-{today}"), group: "tareas", sound: "ms-winsoundevent:Notification.Reminder" })
+    Some(Toast { title, lines, tag: format!("tareas-{today}"), group: "tareas", sound: "ms-winsoundevent:Notification.Reminder", code: None })
 }
 
 fn escape(text: &str) -> String {
@@ -160,8 +185,11 @@ pub fn toast_xml(toast: &Toast, sound: bool) -> String {
             texts.push_str(&format!("<text>{}</text>", escape(&joined.join("\n"))));
         }
     }
+    let actions = toast.code.as_deref().map(escape).map_or_else(String::new, |code| {
+        format!("<actions><action content=\"Copiar {code}\" arguments=\"{COPY_CODE}\" activationType=\"foreground\"/></actions>")
+    });
     format!(
-        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\">{texts}</binding></visual>{}</toast>",
+        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\">{texts}</binding></visual>{actions}{}</toast>",
         escape(toast.group),
         if sound { format!("<audio src=\"{}\"/>", toast.sound) } else { "<audio silent=\"true\"/>".to_string() }
     )
@@ -233,9 +261,26 @@ fn notifier() -> Option<windows::UI::Notifications::ToastNotifier> {
     }
 }
 
+thread_local! {
+    /// Ultimos avisos que esperan una pulsacion (hilo «avisos»). Windows solo avisa de ella mientras
+    /// sigan vivos.
+    static KEPT: std::cell::RefCell<std::collections::VecDeque<Box<dyn std::any::Any>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn keep(toast: Box<dyn std::any::Any>) {
+    KEPT.with_borrow_mut(|kept| {
+        kept.push_back(toast);
+        if kept.len() > KEPT_TOASTS {
+            kept.pop_front();
+        }
+    });
+}
+
 fn deliver(notifier: &windows::UI::Notifications::ToastNotifier, toast: &Toast) -> windows_core::Result<()> {
     use windows::Data::Xml::Dom::XmlDocument;
-    use windows::UI::Notifications::ToastNotification;
+    use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification};
+    use windows_core::Interface;
     let document = XmlDocument::new()?;
     let sound = crate::store::read_state(|state| state.settings.notify_sound);
     document.LoadXml(&windows_core::HSTRING::from(toast_xml(toast, sound)))?;
@@ -244,6 +289,28 @@ fn deliver(notifier: &windows::UI::Notifications::ToastNotifier, toast: &Toast) 
         notification.SetTag(&windows_core::HSTRING::from(toast.tag.as_str()))?;
     }
     notification.SetGroup(&windows_core::HSTRING::from(toast.group))?;
+    if toast.group == BRIEFING_GROUP {
+        let opened = notification.Activated(|_, _| {
+            crate::store::briefing::open();
+            show_main_window();
+        })?;
+        keep(Box::new((notification.clone(), opened)));
+    }
+    if let Some(code) = toast.code.clone() {
+        let pressed = notification.Activated(move |_, args| {
+            let copy = args
+                .as_ref()
+                .and_then(|args| args.cast::<ToastActivatedEventArgs>().ok())
+                .and_then(|args| args.Arguments().ok())
+                .is_some_and(|arguments| arguments.to_string_lossy() == COPY_CODE);
+            if !copy {
+                show_main_window();
+            } else if !crate::webhost::copy_secret(&code) {
+                crate::storage::log_fault("aviso", "No se pudo copiar el código al portapapeles.");
+            }
+        })?;
+        keep(Box::new((notification.clone(), pressed)));
+    }
     notifier.Show(&notification)
 }
 
@@ -327,19 +394,26 @@ pub fn close_main_window() {
     }
 }
 
+const MAIN_TITLE: &str = "Pulse Mail";
+
+fn window_title(window: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut title = [0_u16; 32];
+    // SAFETY: el buffer y su longitud van juntos; con una ventana que ya no existe devuelve 0.
+    let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+    String::from_utf16_lossy(&title[..length.max(0) as usize])
+}
+
 fn main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GW_OWNER, GetWindow, GetWindowTextW, IsWindowVisible};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GW_OWNER, GetWindow, IsWindowVisible};
 
     unsafe extern "system" fn pick(window: HWND, found: LPARAM) -> i32 {
         // SAFETY: `found` apunta al `HWND` de `main_window`, vivo durante la enumeracion.
         unsafe {
             // Las ventanas aparte (redaccion, correos) llevan otro titulo: solo vale la principal.
-            let mut title = [0_u16; 32];
-            let length = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32);
-            let is_main = String::from_utf16_lossy(&title[..length.max(0) as usize]) == "Pulse Mail";
-            if is_main && IsWindowVisible(window) != 0 && GetWindow(window, GW_OWNER).is_null() {
+            if window_title(window) == MAIN_TITLE && IsWindowVisible(window) != 0 && GetWindow(window, GW_OWNER).is_null() {
                 *(found as *mut HWND) = window;
                 return 0;
             }
@@ -530,7 +604,7 @@ pub fn hand_off_to_running_instance() -> bool {
         !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS
     };
     if already_running {
-        bring_to_front(&exe);
+        bring_to_front(&exe, false);
     }
     already_running
 }
@@ -554,7 +628,15 @@ fn process_path(process_id: u32) -> Option<String> {
     }
 }
 
-fn bring_to_front(exe: &str) {
+/// Trae al frente la ventana principal de esta misma app, desde cualquier hilo.
+fn show_main_window() {
+    if let Ok(exe) = std::env::current_exe() {
+        bring_to_front(&exe.display().to_string().to_lowercase(), true);
+    }
+}
+
+/// `own`: la ventana de este proceso; si no, la de otro proceso con el mismo ejecutable.
+fn bring_to_front(exe: &str, own: bool) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
@@ -563,7 +645,8 @@ fn bring_to_front(exe: &str) {
 
     struct Search<'a> {
         exe: &'a str,
-        own: u32,
+        process: u32,
+        own: bool,
         found: HWND,
     }
     unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> i32 {
@@ -575,14 +658,17 @@ fn bring_to_front(exe: &str) {
             }
             let mut process_id = 0;
             GetWindowThreadProcessId(window, &mut process_id);
-            if process_id != search.own && process_path(process_id).as_deref() == Some(search.exe) {
+            if (process_id == search.process) == search.own
+                && process_path(process_id).as_deref() == Some(search.exe)
+                && (!search.own || window_title(window) == MAIN_TITLE)
+            {
                 search.found = window;
                 return 0;
             }
         }
         1
     }
-    let mut search = Search { exe, own: std::process::id(), found: std::ptr::null_mut() };
+    let mut search = Search { exe, process: std::process::id(), own, found: std::ptr::null_mut() };
     // SAFETY: la funcion de retorno solo usa `search`, que vive hasta el final de la llamada.
     unsafe {
         EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
@@ -622,8 +708,14 @@ mod tests {
             message("d", 100, true),
             MailMessage { category: "other".to_string(), ..message("e", 2_000, true) },
         ];
+        let mut page = page;
+        page.push(MailMessage {
+            category: "other".to_string(),
+            subject: "Tu código de verificación".to_string(),
+            ..message("f", 2_000, true)
+        });
         let ids: Vec<&str> = new_mail(&known, 1_000, &page).iter().map(|message| message.id.as_str()).collect();
-        assert_eq!(ids, ["b"]);
+        assert_eq!(ids, ["b", "f"]);
         // La primera sincronizacion de una cuenta no avisa de todo el buzon.
         assert!(new_mail(&HashSet::new(), 0, &page).is_empty());
     }
@@ -695,6 +787,7 @@ mod tests {
             tag: "t".to_string(),
             group: "correo",
             sound: "ms-winsoundevent:Notification.Mail",
+            code: None,
         };
         let xml = toast_xml(&toast, true);
         assert!(xml.contains("<text>Tom &amp; Jerry &lt;tj@x.com&gt;</text>"));
@@ -702,6 +795,35 @@ mod tests {
         assert!(xml.contains("<text>dos\ntres</text>"));
         assert!(xml.contains("Notification.Mail"));
         assert!(toast_xml(&toast, false).contains("silent=\"true\""));
+    }
+
+    #[test]
+    fn a_code_gets_its_own_copy_button() {
+        let xml = toast_xml(&code_toast(&message("a", 1, true), "482913".to_string()), true);
+        assert!(xml.contains("<action content=\"Copiar 482913\" arguments=\"copiar-codigo\""));
+        assert!(roxmltree::Document::parse(&xml).is_ok());
+        let plain = mail_toast("Trabajo", &[&message("a", 1, true)]).unwrap();
+        assert!(!toast_xml(&plain, true).contains("<action"));
+    }
+
+    /// Muestra un aviso con boton y espera a que se pulse: `cargo test -- --ignored copy_button`.
+    #[test]
+    #[ignore]
+    fn copy_button_reaches_the_clipboard() {
+        init_com();
+        let notifier = notifier().expect("notificador");
+        let mail = MailMessage {
+            sender: "Prueba de Pulse Mail <prueba@example.com>".to_string(),
+            subject: "Tu código de verificación".to_string(),
+            preview: "Pulsa el botón para copiar el código de prueba.".to_string(),
+            ..message("prueba-codigo", 1, true)
+        };
+        deliver(&notifier, &code_toast(&mail, "482913".to_string())).expect("aviso entregado");
+        let copied = (0..240).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            crate::webhost::clipboard_text().as_deref() == Some("482913")
+        });
+        assert!(copied, "nadie ha pulsado el botón o no se ha copiado");
     }
 
     #[test]
@@ -731,6 +853,7 @@ mod tests {
             tag: "prueba".to_string(),
             group: "prueba",
             sound: "ms-winsoundevent:Notification.Default",
+            code: None,
         };
         deliver(&notifier, &toast).expect("aviso entregado");
         std::thread::sleep(std::time::Duration::from_millis(500));

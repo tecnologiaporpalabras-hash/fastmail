@@ -93,6 +93,14 @@ pub fn default_views() -> Vec<SmartView> {
     ]
 }
 
+fn outlook_name(id: &str) -> Option<&'static str> {
+    match id {
+        "interesting" => Some("Prioritarios"),
+        "other" => Some("Otros"),
+        _ => None,
+    }
+}
+
 /// Ajustes guardados en `settings.json`. Se guardan las vistas enteras para poder renombrarlas,
 /// ordenarlas y ocultarlas; las nuevas vistas por defecto se anaden al cargar (`with_defaults`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,11 +111,19 @@ pub struct SmartInboxSettings {
     pub semantic_enabled: bool,
     pub semantic_excluded_accounts: Vec<String>,
     pub start_with_interesting: bool,
+    /// Solo dos pestañas, «Prioritarios» y «Otros», como la Bandeja Prioritaria de Outlook. Las
+    /// demas vistas se guardan y vuelven al desactivarlo.
+    pub outlook_tabs: bool,
+    /// Filtro de correo no deseado que aprende de lo que llevas a No deseado o sacas de ahi.
+    pub spam_filter: bool,
+    /// Color elegido para cada tema: clave del tema (`Category::key`) e id de `tag_colors::SWATCHES`.
+    /// Los temas que faltan usan su color por defecto.
+    pub tag_colors: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for SmartInboxSettings {
     fn default() -> Self {
-        Self { enabled: true, views: default_views(), semantic_enabled: false, semantic_excluded_accounts: Vec::new(), start_with_interesting: true }
+        Self { enabled: true, views: default_views(), semantic_enabled: false, semantic_excluded_accounts: Vec::new(), start_with_interesting: true, outlook_tabs: true, spam_filter: true, tag_colors: Default::default() }
     }
 }
 
@@ -132,8 +148,17 @@ impl SmartInboxSettings {
         self
     }
 
-    pub fn visible(&self) -> impl Iterator<Item = &SmartView> {
-        self.views.iter().filter(|view| !view.hidden)
+    /// Pestañas a la vista, con el nombre que se enseña.
+    pub fn visible(&self) -> impl Iterator<Item = (&SmartView, &str)> {
+        self.views
+            .iter()
+            .filter(|view| if self.outlook_tabs { matches!(view.id.as_str(), "interesting" | "other") } else { !view.hidden })
+            .map(|view| (view, if self.outlook_tabs { outlook_name(&view.id).unwrap_or(&view.name) } else { view.name.as_str() }))
+    }
+
+    /// Vista que se enseña al pedir `id`: con las pestañas de Outlook solo hay dos.
+    pub fn resolve<'a>(&self, id: &'a str) -> &'a str {
+        if self.outlook_tabs && !matches!(id, "interesting" | "other") { "interesting" } else { id }
     }
 
     pub fn find(&self, id: &str) -> Option<&SmartView> {
@@ -163,6 +188,21 @@ mod tests {
         let urgent = analysis(vec![Category::Otros], ConversationStatus::RequiresReply, Priority::Urgent);
         assert!(find("priority").matches(&message, Some(&urgent)));
         assert!(find("reply").matches(&message, Some(&urgent)));
+    }
+
+    #[test]
+    fn outlook_tabs_show_only_prioritarios_and_otros() {
+        let mut settings = SmartInboxSettings::default();
+        let names: Vec<&str> = settings.visible().map(|(_, name)| name).collect();
+        assert_eq!(names, ["Prioritarios", "Otros"]);
+        assert_eq!(settings.resolve("documents"), "interesting");
+        assert_eq!(settings.resolve("other"), "other");
+        settings.outlook_tabs = false;
+        assert!(settings.visible().count() > 2);
+        assert_eq!(settings.resolve("documents"), "documents");
+        // Ajustes de antes de esta opcion: empiezan con las pestañas de Outlook.
+        let old: SmartInboxSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(old.outlook_tabs);
     }
 
     #[test]

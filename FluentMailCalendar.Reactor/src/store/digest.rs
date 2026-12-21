@@ -125,7 +125,7 @@ pub fn metric_messages<'a>(state: &'a AppState, account: &str, metric: Metric, n
         .collect()
 }
 
-fn inbox_messages<'a>(state: &'a AppState, account: &str) -> impl Iterator<Item = &'a MailMessage> {
+pub(super) fn inbox_messages<'a>(state: &'a AppState, account: &str) -> impl Iterator<Item = &'a MailMessage> {
     state
         .mail
         .get(account)
@@ -188,7 +188,7 @@ fn available(state: &AppState) -> bool {
         && state.selected_message().is_none()
         && state.external_mail.is_none()
         && !state.compose.open
-        && state.checked_message_ids.is_empty()
+        && state.checked.is_empty()
 }
 
 pub(super) fn start() {
@@ -481,7 +481,7 @@ mod tests {
         state.digest.last_start = Some(start);
         assert!(!due(&state, false, start + Duration::from_secs(1799)));
         assert!(due(&state, false, start + REFRESH_AFTER));
-        state.checked_message_ids.push("1".into());
+        state.checked.push(("a".into(), "1".into()));
         assert!(!due(&state, true, start + REFRESH_AFTER));
     }
 
