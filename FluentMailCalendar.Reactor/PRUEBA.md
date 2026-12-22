@@ -194,6 +194,12 @@ Contactos:
 - [ ] A la izquierda, la lista por letras con buscador; a la derecha, la ficha del contacto elegido.
 - [ ] **Enviar correo** y cada dirección abren un mensaje nuevo para ese contacto.
 
+## 3 ter bis. Botones de los avisos
+
+- [ ] Con la app minimizada, el aviso de un correo nuevo muestra **Archivar** y **Marcar como leído**, y los dos funcionan.
+- [ ] El de una invitación muestra la fecha, y **Aceptar**, **Quizá** o **Rechazar** le llega a quien organiza.
+- [ ] Pulsar el aviso, y no un botón, abre Pulse Mail.
+
 ## 3 quater. Publicar en la Microsoft Store
 
 La guía completa, con los textos de la ficha y las notas de certificación, está en `package\STORE.md`.

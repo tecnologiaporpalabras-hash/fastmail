@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, channel};
 
-use crate::model::{CalendarEvent, MailMessage, TaskItem};
+use crate::model::{CalendarEvent, EventResponse, MailMessage, TaskItem};
 
 /// Antelacion con la que se avisa de una cita, como el recordatorio por defecto de Outlook.
 pub const EVENT_LEAD_SECS: i64 = 15 * 60;
@@ -16,7 +16,7 @@ pub const BRIEFING_GROUP: &str = "briefing";
 /// Lo que Windows devuelve al pulsar el boton de copiar. El codigo no viaja en el aviso.
 const COPY_CODE: &str = "copiar-codigo";
 /// Avisos con boton que siguen respondiendo a la vez.
-const KEPT_TOASTS: usize = 12;
+const KEPT_TOASTS: usize = 24;
 /// Identidad con la que se muestran los avisos cuando la app no esta instalada como paquete.
 const DESKTOP_AUMID: &str = "Luskao.PulseMail.Escritorio";
 
@@ -58,7 +58,45 @@ pub fn due_tasks(tasks: &[TaskItem], today: chrono::NaiveDate) -> Vec<&TaskItem>
     tasks.iter().filter(|task| !task.completed && task.due.is_some_and(|due| due <= today)).collect()
 }
 
+/// Lo que se hace con un correo desde los botones de su aviso.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailAction {
+    Archive,
+    Read,
+    Answer(EventResponse),
+}
+
+impl MailAction {
+    pub const ANSWERS: [Self; 3] =
+        [Self::Answer(EventResponse::Accept), Self::Answer(EventResponse::Tentative), Self::Answer(EventResponse::Decline)];
+
+    /// Lo que Windows devuelve al pulsarlo.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Archive => "archivar",
+            Self::Read => "leido",
+            Self::Answer(response) => response.id(),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Archive => "Archivar",
+            Self::Read => "Marcar como leído",
+            Self::Answer(response) => response.button(),
+        }
+    }
+}
+
+/// Botones del aviso de un correo y a cual se refieren.
 #[derive(Clone, Debug, PartialEq)]
+pub struct MailButtons {
+    pub account_id: String,
+    pub message_id: String,
+    pub actions: Vec<MailAction>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Toast {
     pub title: String,
     pub lines: Vec<String>,
@@ -68,6 +106,7 @@ pub struct Toast {
     pub sound: &'static str,
     /// Codigo de verificacion que se copia con un boton del aviso.
     pub code: Option<String>,
+    pub mail: Option<MailButtons>,
 }
 
 fn sender_label(sender: &str) -> String {
@@ -84,7 +123,7 @@ pub fn mail_toast(account: &str, messages: &[&MailMessage]) -> Option<Toast> {
             tag: first.id.chars().rev().take(60).collect(),
             group: "correo",
             sound: "ms-winsoundevent:Notification.Mail",
-            code: None,
+            ..Toast::default()
         }
     } else {
         let mut lines: Vec<String> = messages
@@ -102,7 +141,7 @@ pub fn mail_toast(account: &str, messages: &[&MailMessage]) -> Option<Toast> {
             tag: format!("varios-{}", first.id.chars().rev().take(50).collect::<String>()),
             group: "correo",
             sound: "ms-winsoundevent:Notification.Mail",
-            code: None,
+            ..Toast::default()
         }
     };
     Some(toast)
@@ -117,6 +156,7 @@ pub fn code_toast(message: &MailMessage, code: String) -> Toast {
         group: "correo",
         sound: "ms-winsoundevent:Notification.Mail",
         code: Some(code),
+        ..Toast::default()
     }
 }
 
@@ -136,7 +176,7 @@ pub fn event_toast(event: &CalendarEvent, now: i64) -> Toast {
         tag: event_key(event).chars().rev().take(60).collect(),
         group: "calendario",
         sound: "ms-winsoundevent:Notification.Reminder",
-        code: None,
+        ..Toast::default()
     }
 }
 
@@ -155,7 +195,7 @@ pub fn tasks_toast(tasks: &[&TaskItem], today: chrono::NaiveDate) -> Option<Toas
         lines.push(format!("y {} más", tasks.len() - 2));
     }
     let _ = first;
-    Some(Toast { title, lines, tag: format!("tareas-{today}"), group: "tareas", sound: "ms-winsoundevent:Notification.Reminder", code: None })
+    Some(Toast { title, lines, tag: format!("tareas-{today}"), group: "tareas", sound: "ms-winsoundevent:Notification.Reminder", ..Toast::default() })
 }
 
 fn escape(text: &str) -> String {
@@ -185,9 +225,19 @@ pub fn toast_xml(toast: &Toast, sound: bool) -> String {
             texts.push_str(&format!("<text>{}</text>", escape(&joined.join("\n"))));
         }
     }
-    let actions = toast.code.as_deref().map(escape).map_or_else(String::new, |code| {
-        format!("<actions><action content=\"Copiar {code}\" arguments=\"{COPY_CODE}\" activationType=\"foreground\"/></actions>")
-    });
+    let button = |label: &str, id: &str| {
+        format!("<action content=\"{}\" arguments=\"{id}\" activationType=\"foreground\"/>", escape(label))
+    };
+    let mut actions = String::new();
+    if let Some(code) = &toast.code {
+        actions.push_str(&button(&format!("Copiar {code}"), COPY_CODE));
+    }
+    for action in toast.mail.iter().flat_map(|mail| &mail.actions) {
+        actions.push_str(&button(action.label(), action.id()));
+    }
+    if !actions.is_empty() {
+        actions = format!("<actions>{actions}</actions>");
+    }
     format!(
         "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\">{texts}</binding></visual>{actions}{}</toast>",
         escape(toast.group),
@@ -277,10 +327,18 @@ fn keep(toast: Box<dyn std::any::Any>) {
     });
 }
 
+/// Boton pulsado, o el grupo del aviso si se ha pulsado el aviso en si.
+fn pressed_argument(args: Option<&windows_core::IInspectable>) -> String {
+    use windows_core::Interface;
+    args.and_then(|args| args.cast::<windows::UI::Notifications::ToastActivatedEventArgs>().ok())
+        .and_then(|args| args.Arguments().ok())
+        .map(|arguments| arguments.to_string_lossy())
+        .unwrap_or_default()
+}
+
 fn deliver(notifier: &windows::UI::Notifications::ToastNotifier, toast: &Toast) -> windows_core::Result<()> {
     use windows::Data::Xml::Dom::XmlDocument;
-    use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification};
-    use windows_core::Interface;
+    use windows::UI::Notifications::ToastNotification;
     let document = XmlDocument::new()?;
     let sound = crate::store::read_state(|state| state.settings.notify_sound);
     document.LoadXml(&windows_core::HSTRING::from(toast_xml(toast, sound)))?;
@@ -298,15 +356,20 @@ fn deliver(notifier: &windows::UI::Notifications::ToastNotifier, toast: &Toast) 
     }
     if let Some(code) = toast.code.clone() {
         let pressed = notification.Activated(move |_, args| {
-            let copy = args
-                .as_ref()
-                .and_then(|args| args.cast::<ToastActivatedEventArgs>().ok())
-                .and_then(|args| args.Arguments().ok())
-                .is_some_and(|arguments| arguments.to_string_lossy() == COPY_CODE);
-            if !copy {
+            if pressed_argument(args.as_ref()) != COPY_CODE {
                 show_main_window();
             } else if !crate::webhost::copy_secret(&code) {
                 crate::storage::log_fault("aviso", "No se pudo copiar el código al portapapeles.");
+            }
+        })?;
+        keep(Box::new((notification.clone(), pressed)));
+    }
+    if let Some(mail) = toast.mail.clone() {
+        let pressed = notification.Activated(move |_, args| {
+            let argument = pressed_argument(args.as_ref());
+            match mail.actions.iter().find(|action| action.id() == argument) {
+                Some(action) => crate::store::toast_actions::press(&mail.account_id, &mail.message_id, *action),
+                None => show_main_window(),
             }
         })?;
         keep(Box::new((notification.clone(), pressed)));
@@ -787,7 +850,7 @@ mod tests {
             tag: "t".to_string(),
             group: "correo",
             sound: "ms-winsoundevent:Notification.Mail",
-            code: None,
+            ..Toast::default()
         };
         let xml = toast_xml(&toast, true);
         assert!(xml.contains("<text>Tom &amp; Jerry &lt;tj@x.com&gt;</text>"));
@@ -804,6 +867,22 @@ mod tests {
         assert!(roxmltree::Document::parse(&xml).is_ok());
         let plain = mail_toast("Trabajo", &[&message("a", 1, true)]).unwrap();
         assert!(!toast_xml(&plain, true).contains("<action"));
+    }
+
+    #[test]
+    fn mail_buttons_say_what_they_do_and_have_distinct_ids() {
+        let mut toast = mail_toast("Trabajo", &[&message("a", 1, true)]).unwrap();
+        let mut actions = vec![MailAction::Archive, MailAction::Read];
+        toast.mail = Some(MailButtons { account_id: "c".into(), message_id: "a".into(), actions: actions.clone() });
+        let xml = toast_xml(&toast, true);
+        assert!(xml.contains("<action content=\"Archivar\" arguments=\"archivar\""));
+        assert!(xml.contains("<action content=\"Marcar como leído\" arguments=\"leido\""));
+        assert!(roxmltree::Document::parse(&xml).is_ok());
+        actions.extend(MailAction::ANSWERS);
+        let ids: HashSet<&str> = actions.iter().map(|action| action.id()).collect();
+        assert_eq!(ids.len(), actions.len());
+        // Pulsar el aviso, y no un boton, devuelve el grupo: no puede confundirse con una accion.
+        assert!(!ids.contains(toast.group) && !ids.contains(COPY_CODE));
     }
 
     /// Muestra un aviso con boton y espera a que se pulse: `cargo test -- --ignored copy_button`.
@@ -853,7 +932,7 @@ mod tests {
             tag: "prueba".to_string(),
             group: "prueba",
             sound: "ms-winsoundevent:Notification.Default",
-            code: None,
+            ..Toast::default()
         };
         deliver(&notifier, &toast).expect("aviso entregado");
         std::thread::sleep(std::time::Duration::from_millis(500));

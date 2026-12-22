@@ -278,7 +278,7 @@ pub(super) fn start() {
                 tag: format!("briefing-{}", now.date_naive()),
                 group: notify::BRIEFING_GROUP,
                 sound: "ms-winsoundevent:Notification.Default",
-                code: None,
+                ..notify::Toast::default()
             });
         }
     });

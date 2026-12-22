@@ -9,6 +9,7 @@ pub mod briefing;
 pub mod calendar;
 pub mod digest;
 pub mod event_edit;
+pub mod toast_actions;
 mod background;
 pub mod mail_search;
 pub mod moves;
@@ -1483,7 +1484,7 @@ fn fetch_first_page(account: &MailAccount, folder: &MailFolder) -> Result<(), St
                 Ok(Some(delta)) => {
                     let arrived = arrived_mail(account, folder, &cached, &delta.updated);
                     mutate(|state| state.apply_graph_delta(&account.id, &folder.id, delta));
-                    announce_mail(account, arrived);
+                    toast_actions::announce_mail(account, arrived);
                     return Ok(());
                 }
                 Ok(None) => {}
@@ -1505,7 +1506,7 @@ fn fetch_first_page(account: &MailAccount, folder: &MailFolder) -> Result<(), St
         }
         state.apply_page(&account.id, &folder.id, 0, page);
     });
-    announce_mail(account, arrived);
+    toast_actions::announce_mail(account, arrived);
     Ok(())
 }
 
@@ -1519,31 +1520,7 @@ fn arrived_mail(account: &MailAccount, folder: &MailFolder, cached: &[MailMessag
     notify::new_mail(&known, newest, fresh).into_iter().cloned().collect()
 }
 
-/// Avisa del correo nuevo. Los que traen un codigo de verificacion salen aparte, con un boton para
-/// copiarlo; si no se ve en el asunto ni en el extracto (IMAP no lo da), se mira en el cuerpo.
-fn announce_mail(account: &MailAccount, arrived: Vec<MailMessage>) {
-    const CODE_TOASTS: usize = 3;
-    let mut codes = 0;
-    let mut rest = Vec::new();
-    for message in &arrived {
-        let code = if codes < CODE_TOASTS && crate::codes::mentions_code(message) {
-            verification_code(account, message)
-        } else {
-            None
-        };
-        if let Some(code) = code {
-            codes += 1;
-            notify::show(notify::code_toast(message, code));
-        } else if message.category != "other" {
-            rest.push(message);
-        }
-    }
-    let name = if account.alias.trim().is_empty() { &account.email } else { &account.alias };
-    if let Some(toast) = notify::mail_toast(name, &rest) {
-        notify::show(toast);
-    }
-}
-
+/// Si el codigo no se ve en el asunto ni en el extracto (IMAP no lo da), se mira en el cuerpo.
 fn verification_code(account: &MailAccount, message: &MailMessage) -> Option<String> {
     crate::codes::in_summary(message).or_else(|| match connectors::fetch_body(account, message) {
         Ok(body) => crate::codes::find(&message.subject, &body.text),
@@ -2801,24 +2778,7 @@ pub fn ensure_body(account_id: &str, message_id: &str) {
         } else if read(|state| state.offline) {
             Err("Este mensaje todavía no se ha descargado. Conéctate para leerlo completo.".into())
         } else {
-            connectors::fetch_body(&account, &message).inspect(|body| {
-                let _writer = CACHE_WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if read(|state| state.find_message(&account.id, &message.id).is_none()) {
-                    return;
-                }
-                let saved = storage::mail_db::save_body(&account.id, &message.id, body).and_then(|exists| {
-                    if !exists {
-                        write_cache_snapshot(&account.id)?;
-                        storage::mail_db::save_body(&account.id, &message.id, body)?;
-                    }
-                    Ok(())
-                });
-                if let Err(error) = saved {
-                    storage::log_fault("mail-cache-body", &error);
-                } else {
-                    semantic::schedule(&account.id);
-                }
-            })
+            connectors::fetch_body(&account, &message).inspect(|body| cache_body(&account.id, &message.id, body))
         };
         let result = result.or_else(|error| old.ok_or(error));
         let check = mutate(|state| {
@@ -2840,6 +2800,26 @@ pub fn ensure_body(account_id: &str, message_id: &str) {
             scam::start(&account.id, &message.id);
         }
     });
+}
+
+/// Guarda en disco un cuerpo recien descargado.
+fn cache_body(account_id: &str, message_id: &str, body: &MessageBody) {
+    let _writer = CACHE_WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if read(|state| state.find_message(account_id, message_id).is_none()) {
+        return;
+    }
+    let saved = storage::mail_db::save_body(account_id, message_id, body).and_then(|exists| {
+        if !exists {
+            write_cache_snapshot(account_id)?;
+            storage::mail_db::save_body(account_id, message_id, body)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        storage::log_fault("mail-cache-body", &error);
+    } else {
+        semantic::schedule(account_id);
+    }
 }
 
 fn set_messages_read(ids: Vec<String>, read_flag: bool) {

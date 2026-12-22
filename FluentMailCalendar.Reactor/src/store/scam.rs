@@ -155,6 +155,12 @@ pub(super) fn scan_unread(since: i64) -> Vec<(String, String, Level)> {
         .collect()
 }
 
+/// La menor sospecha sobre un correo ya descargado. Bloquea: llamar desde un hilo.
+pub(super) fn is_suspicious(message: &MailMessage, body: &MessageBody) -> bool {
+    let settled = if scam::find_ibans(&body.text).is_empty() { HashSet::new() } else { settled_ibans(message) };
+    scam::analyze(message, body, &known(), &settled).level != Level::None
+}
+
 fn known() -> Arc<Known> {
     static KNOWN: Mutex<Option<(Instant, Arc<Known>)>> = Mutex::new(None);
     let mut slot = KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

@@ -87,6 +87,9 @@ que no puede borrar para siempre: lo hace Gmail a los 30 días de estar en la pa
   sin red ni IA sobre el asunto y el extracto; si hablan de un código y no se ve (IMAP no da extracto), se descarga el
   cuerpo. Ante la duda no hay botón. Entra también lo de «Otros». El código se copia fuera del historial del portapapeles.
   La pulsación solo llega con la app abierta: no hay activador COM registrado.
+- **Botones de los avisos (`store/toast_actions.rs`):** archivar, marcar como leído y contestar invitaciones. Para saber si
+  hay invitación se descarga el cuerpo, en un hilo aparte y solo si llegan tres correos o menos. Con la menor sospecha de
+  estafa no hay botones de respuesta. Igual que «Copiar», solo responden con la app abierta.
 - **Briefing diario (`store/briefing.rs`, `briefing_view.rs`):** panel sobre la ventana con agenda, correos por responder,
   esperas, sospechosos y boletines, sin IA. `build` es puro y se calcula en cada dibujo; solo la agenda, las tareas y la
   revisión de estafas se piden al abrirlo. Sale al arrancar si toca y no hay nada a medias; con la app ya abierta llega un

@@ -5125,7 +5125,7 @@ fn settings_view(state: &AppState) -> Element {
             setting_card(
                 "\u{E715}",
                 "Correo nuevo",
-                "Avisa cuando llega correo a la bandeja de entrada. Si trae un código de verificación, el aviso tiene un botón para copiarlo.",
+                "Avisa cuando llega correo a la bandeja de entrada. El aviso tiene botones para archivarlo, marcarlo como leído, copiar su código o contestar a la invitación.",
                 ToggleSwitch::new(state.settings.notify_mail).on_toggled(store::set_notify_mail),
             ),
             setting_card(

@@ -91,6 +91,8 @@ foreach ($platform in $Platforms) {
     # El modelo MiniLM-v2 (90 MB) no va en el paquete: la app lo descarga desde Configuración si se
     # activa la IA local. El motor de la carpeta npu sí va.
     Remove-StagingDirectory (Join-Path $layout 'npu\models')
+    # Los simbolos de depuracion no hacen falta para ejecutar y llevan rutas de este equipo.
+    Get-ChildItem -LiteralPath $layout -Recurse -File -Filter '*.pdb' | Remove-Item -Force
     Copy-Item -Recurse (Join-Path $project 'package\Assets') (Join-Path $layout 'Assets')
 
     $manifest = (Get-Content -Raw -Encoding UTF8 (Join-Path $project 'package\Package.appxmanifest')).

@@ -207,7 +207,7 @@ pub fn event_form(state: &AppState, editor: &EventEditor) -> Element {
 }
 
 /// «Lunes 14 dic · 9:00 – 10:30».
-fn invitation_when(invitation: &Invitation) -> String {
+pub fn invitation_when(invitation: &Invitation) -> String {
     let event = CalendarEvent {
         start_epoch: invitation.start_epoch,
         end_epoch: invitation.end_epoch,

@@ -377,6 +377,15 @@ pub fn respond(event: &CalendarEvent, response: EventResponse) {
 
 /// Contesta la invitacion de un correo abierto.
 pub fn answer_mail(account_id: &str, message_id: &str, response: EventResponse) {
+    answer(account_id, message_id, response, false);
+}
+
+/// Como [`answer_mail`], pero los fallos se dicen con otro aviso. `false` si no se ha podido empezar.
+pub(super) fn answer_from_toast(account_id: &str, message_id: &str, response: EventResponse) -> bool {
+    answer(account_id, message_id, response, true)
+}
+
+fn answer(account_id: &str, message_id: &str, response: EventResponse, from_toast: bool) -> bool {
     let key = body_key(account_id, message_id);
     let job = read(|state| {
         let account = state.settings.accounts.iter().find(|account| account.id == account_id)?.clone();
@@ -385,9 +394,9 @@ pub fn answer_mail(account_id: &str, message_id: &str, response: EventResponse) 
         let invitation = body.invitation.clone()?;
         state.invitation_refusal(&account, message, &invitation).is_none().then_some((account, invitation))
     });
-    let Some((account, invitation)) = job else { return };
+    let Some((account, invitation)) = job else { return false };
     if !start_work() {
-        return;
+        return false;
     }
     let message_id = message_id.to_string();
     spawn("answer-invitation", move || {
@@ -408,6 +417,9 @@ pub fn answer_mail(account_id: &str, message_id: &str, response: EventResponse) 
         {
             storage::log_fault("mail-cache-body", &error);
         }
+        if from_toast && let Ok(Some(text)) | Err(text) = &result {
+            crate::notify::show(super::toast_actions::answer_toast(answered, text));
+        }
         match result {
             Ok(None) => set_notice(Severity::Success, format!("«{}»: has {}.", invitation.title, response.done())),
             Ok(Some(warning)) => set_notice(Severity::Warning, warning),
@@ -418,6 +430,7 @@ pub fn answer_mail(account_id: &str, message_id: &str, response: EventResponse) 
             refresh_calendar();
         }
     });
+    true
 }
 
 #[cfg(test)]

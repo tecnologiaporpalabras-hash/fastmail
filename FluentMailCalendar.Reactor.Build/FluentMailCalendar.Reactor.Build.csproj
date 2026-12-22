@@ -48,7 +48,7 @@
       <!-- La app es autocontenida: necesita el Windows App SDK que build.rs deja junto al exe,
            incluidas las subcarpetas de idioma. Sin ellas WinUI se cierra al crear ciertos controles. -->
       <ReactorRuntimeFiles Include="$(ReactorOutputDir)**\*"
-                           Exclude="$(ReactorOutputDir)build\**;$(ReactorOutputDir)deps\**;$(ReactorOutputDir)examples\**;$(ReactorOutputDir)incremental\**;$(ReactorOutputDir).fingerprint\**;$(ReactorOutputDir)*.pdb;$(ReactorOutputDir)*.d;$(ReactorOutputDir).cargo-*" />
+                           Exclude="$(ReactorOutputDir)build\**;$(ReactorOutputDir)deps\**;$(ReactorOutputDir)examples\**;$(ReactorOutputDir)incremental\**;$(ReactorOutputDir).fingerprint\**;$(ReactorOutputDir)**\*.pdb;$(ReactorOutputDir)*.d;$(ReactorOutputDir).cargo-*" />
     </ItemGroup>
     <MakeDir Directories="$(ReactorArtifactsDir)" />
     <Copy SourceFiles="@(ReactorRuntimeFiles)" DestinationFolder="$(ReactorArtifactsDir)%(RecursiveDir)" SkipUnchangedFiles="true" />

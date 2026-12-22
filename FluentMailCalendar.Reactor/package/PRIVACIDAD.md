@@ -35,7 +35,8 @@ datos de Windows (DPAPI), de forma que solo tu usuario de Windows puede descifra
 
 La clasificación de la bandeja, el aviso de estafas, el resumen de correo y el briefing diario se
 calculan en tu equipo con reglas propias de la aplicación, sin enviar nada a nadie. También se buscan
-así los códigos de verificación del correo nuevo, para que puedas copiarlos desde el aviso. Si ocurre un
+así los códigos de verificación y las invitaciones del correo nuevo, para que puedas copiarlos o
+contestarlas desde el aviso; para ello se descarga el mensaje al llegar. Si ocurre un
 error, la aplicación lo anota en un archivo de registro de la misma carpeta, que no se envía.
 
 ## Con quién se conecta
