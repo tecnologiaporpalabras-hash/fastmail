@@ -135,6 +135,37 @@ pub fn build_message(account: &MailAccount, draft: &Draft) -> Result<Message, St
 
 /// Reaccion de Gmail: texto, la parte JSON de la reaccion y HTML, en ese orden (el que recomienda
 /// Google, porque unos clientes muestran la primera parte y otros la ultima).
+/// Respuesta a una invitacion, para quien la organiza.
+pub struct EventReply<'a> {
+    pub to: &'a str,
+    pub subject: &'a str,
+    pub text: &'a str,
+    /// El iCalendar con `METHOD:REPLY`.
+    pub calendar: &'a str,
+}
+
+/// El programa de quien organiza busca la parte `text/calendar` y apunta la respuesta el solo.
+pub fn build_event_reply(account: &MailAccount, reply: &EventReply<'_>) -> Result<Message, String> {
+    let calendar = ContentType::parse("text/calendar; charset=utf-8; method=REPLY").map_err(|error| error.to_string())?;
+    // Un asunto recibido puede traer saltos de linea.
+    let subject = reply.subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    Message::builder()
+        .from(from_mailbox(account)?)
+        .to(mailbox(reply.to)?)
+        .message_id(Some(new_message_id(account)))
+        .subject(subject)
+        .multipart(
+            MultiPart::alternative()
+                .singlepart(SinglePart::plain(reply.text.to_string()))
+                .singlepart(SinglePart::builder().header(calendar).body(reply.calendar.to_string())),
+        )
+        .map_err(|error| error.to_string())
+}
+
+pub fn send_event_reply(account: &MailAccount, password: &str, reply: &EventReply<'_>) -> Result<(), String> {
+    transport(account, password)?.send(&build_event_reply(account, reply)?).map(drop).map_err(|error| error.to_string())
+}
+
 fn reaction_alternative(text: &str, emoji: &str) -> Result<MultiPart, String> {
     let kind = ContentType::parse("text/vnd.google.email-reaction+json; charset=UTF-8").map_err(|error| error.to_string())?;
     let json = serde_json::json!({ "emoji": emoji, "version": 1 }).to_string();
@@ -288,6 +319,7 @@ pub fn test_connection(account: &MailAccount, password: &str) -> Result<String, 
 mod tests {
     use super::*;
     use lettre::transport::smtp::client::Tls;
+    use mail_parser::MimeHeaders as _;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -312,6 +344,22 @@ mod tests {
             references: "<m0@a.com> <m1@a.com>".to_string(),
             ..Draft::default()
         }
+    }
+
+    #[test]
+    fn event_replies_carry_a_calendar_part_the_organizer_can_read() {
+        let calendar = "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Reunión\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let reply = EventReply { to: "eva@example.com", subject: "Aceptada: uno\r\nBcc: otro@example.com", text: "Voy", calendar };
+        let message = build_event_reply(&account(), &reply).expect("mensaje");
+        assert_eq!(message.envelope().to().len(), 1);
+        let raw = message.formatted();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).expect("mensaje");
+        assert_eq!(parsed.subject(), Some("Aceptada: uno Bcc: otro@example.com"));
+        assert!(parsed.bcc().is_none());
+        let part = parsed.parts.iter().find(|part| part.content_type().is_some_and(|kind| kind.subtype() == Some("calendar"))).expect("cita");
+        assert_eq!(part.content_type().and_then(|kind| kind.attribute("method")), Some("REPLY"));
+        assert_eq!(part.text_contents().map(|text| text.replace("\r\n", "\n")), Some(calendar.replace("\r\n", "\n")));
+        assert!(build_event_reply(&account(), &EventReply { to: "nadie", ..reply }).is_err());
     }
 
     #[test]

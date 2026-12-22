@@ -151,6 +151,7 @@ Otras pantallas:
 ## 3 bis. Lista de correo, gestos y organización
 
 - [ ] La lista se ve como en Outlook: grupos por fecha, tres líneas por correo y barra azul en los no leídos.
+- [ ] Al arrastrar el hueco entre cuentas, lista y lector cambia su ancho; tras reiniciar se conserva, y con doble clic vuelve al original.
 - [ ] El correo seleccionado lleva un marco de color. En **Configuración** se cambia el color y se conserva al reiniciar.
 - [ ] Con el dedo en la pantalla táctil, desliza un correo hasta que aparezca el nombre de la acción y suelta: por defecto, a la izquierda elimina y a la derecha archiva. Con el ratón se hace igual, arrastrando con el botón pulsado.
 - [ ] Deslizar con dos dedos en el panel táctil del portátil no hace nada: Windows lo trata como desplazamiento, no como arrastre.

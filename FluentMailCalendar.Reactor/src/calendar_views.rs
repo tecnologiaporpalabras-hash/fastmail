@@ -104,7 +104,7 @@ pub fn calendar_view(state: &AppState) -> Element {
     };
     let selected = state.selected_event.as_ref().and_then(|key| events.iter().find(|event| &event.key() == key));
     let (detail, detail_width): (Element, GridLength) = match selected {
-        Some(event) => (side_detail(state, event), GridLength::Pixel(DETAIL_WIDTH)),
+        Some(event) => (detail_panel(state, event), GridLength::Pixel(DETAIL_WIDTH)),
         None => (Element::Empty, GridLength::Pixel(0.0)),
     };
     // La vista se monta de cero al cambiar de modo o de rango: reutilizar por posicion los controles
@@ -114,7 +114,7 @@ pub fn calendar_view(state: &AppState) -> Element {
     // En una ventana estrecha el panel del mes se esconde: si no, los dias no se leian.
     let narrow = crate::layout::size() == crate::layout::Size::Narrow;
     let sidebar: Element = if narrow { Element::Empty } else { side_panel(calendar_sidebar(state, &events, &tasks)).into() };
-    grid((
+    let view = grid((
         border(sidebar),
         grid((
             calendar_toolbar(state),
@@ -126,8 +126,25 @@ pub fn calendar_view(state: &AppState) -> Element {
         .grid_column(1),
         border(detail).grid_column(2),
     ))
-    .columns([GridLength::Pixel(if narrow { 0.0 } else { SIDEBAR_WIDTH }), GridLength::Star(1.0), detail_width])
-    .into()
+    .columns([GridLength::Pixel(if narrow { 0.0 } else { SIDEBAR_WIDTH }), GridLength::Star(1.0), detail_width]);
+    // El dialogo va aparte, como los del correo.
+    border(grid((border(grid((crate::event_views::delete_dialog(state),))), view))).into()
+}
+
+/// El evento elegido o, si se esta cambiando, su formulario.
+fn detail_panel(state: &AppState, event: &CalendarEvent) -> Element {
+    match &state.cal.editor {
+        Some(editor) if editor.event.key() == event.key() => border(scroll_viewer(
+            border(crate::event_views::event_form(state, editor))
+                .padding(Thickness { left: 16.0, top: 14.0, right: SCROLL_LANE + 4.0, bottom: 16.0 }),
+        ))
+        .background(ThemeRef::LayerFill)
+        .border_brush(ThemeRef::DividerStroke)
+        .border_thickness(Thickness { left: 1.0, top: 0.0, right: 0.0, bottom: 0.0 })
+        .with_key(format!("formulario:{}", event.key()))
+        .into(),
+        _ => side_detail(state, event),
+    }
 }
 
 /// Cuentas de Google que iniciaron sesion antes de que Pulse Mail leyera su calendario.
@@ -259,7 +276,7 @@ fn quick_add_box(state: &AppState) -> Element {
         .on_text_changed(cal::set_quick_text)
         .on_query_submitted(|_: String| cal::submit_quick_add());
     let consent: Element = if state.cal.needs_consent.is_some() {
-        button("Permitir crear eventos").icon(Symbol::Permissions).on_click(cal::allow_calendar_writes).into()
+        button("Permitir cambiar el calendario").icon(Symbol::Permissions).on_click(cal::allow_calendar_writes).into()
     } else {
         Element::Empty
     };
@@ -677,6 +694,7 @@ fn side_detail(state: &AppState, event: &CalendarEvent) -> Element {
     if event.recurring {
         when_lines.push(line("Forma parte de una serie").font_size(12.0).foreground(ThemeRef::SecondaryText).into());
     }
+    parts.push(crate::event_views::event_actions(state, event));
     parts.push(section("\u{E823}", vstack(when_lines).spacing(2.0).into()));
     if !event.location.trim().is_empty() {
         parts.push(section("\u{E707}", text_block(event.location.clone()).wrap().selectable().into()));

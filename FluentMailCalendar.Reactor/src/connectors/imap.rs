@@ -1027,7 +1027,18 @@ pub(super) fn parse_body(raw: &[u8]) -> MessageBody {
             .collect();
         crate::html::inline_cid_images(html, &images)
     });
-    MessageBody { text, html, has_remote_images, attachments }
+    // La invitacion viaja como una version mas del texto, como adjunto o de las dos formas.
+    let invitation = parsed
+        .parts
+        .iter()
+        .filter(|part| {
+            let calendar = part.content_type().is_some_and(|kind| {
+                kind.ctype().eq_ignore_ascii_case("text") && kind.subtype().is_some_and(|kind| kind.eq_ignore_ascii_case("calendar"))
+            });
+            calendar || part.attachment_name().is_some_and(|name| name.to_ascii_lowercase().ends_with(".ics"))
+        })
+        .find_map(|part| super::ical::edit::invitation(part.text_contents()?));
+    MessageBody { text, html, has_remote_images, attachments, invitation, invitation_checked: true }
 }
 
 fn set_read_on<S: Read + Write>(
@@ -1186,7 +1197,14 @@ mod tests {
 
     #[test]
     fn plain_message_has_no_html() {
+        let calendar = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20260706T070000Z\r\nSUMMARY:Comida\r\nORGANIZER:mailto:eva@x.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        for (kind, extra) in [("text/calendar; charset=utf-8; method=REQUEST", ""), ("application/ics; name=\"invite.ics\"", "Content-Disposition: attachment; filename=\"invite.ics\"\r\n")] {
+            let raw = format!("From: eva@x.com\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nVen\r\n--b\r\nContent-Type: {kind}\r\n{extra}\r\n{calendar}\r\n--b--\r\n");
+            let body = parse_body(raw.as_bytes());
+            assert_eq!(body.invitation.map(|found| found.title).as_deref(), Some("Comida"), "{kind}");
+        }
         let body = parse_body(b"From: a@b.com\r\nSubject: x\r\nContent-Type: text/plain\r\n\r\nHola\r\n");
+        assert!(body.invitation.is_none() && body.invitation_checked);
         assert_eq!(body.text, "Hola");
         assert_eq!(body.html, None);
     }

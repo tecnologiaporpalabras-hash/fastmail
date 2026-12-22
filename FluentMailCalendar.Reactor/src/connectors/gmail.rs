@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::graph::{Profile, https_agent};
 use super::{Conversation, events, MessagePage, QueuedMoveError, ServerSearchPage, imap, oauth, relocated_message, smtp};
 use crate::model::{
-    CalendarEvent, CalendarInfo, ContactCard, Draft, EventAttendee, FolderRole, MailAccount, MailFolder, MailMessage,
+    CalendarEvent, CalendarInfo, ContactCard, Draft, EventAttendee, EventChange, EventResponse, EventScope, FolderRole, MailAccount, MailFolder, MailMessage,
     MessageBody, NewEvent, TaskItem, TaskList,
     parse_recipients, recipient_address,
 };
@@ -199,6 +199,32 @@ pub fn create_event(account: &MailAccount, calendar_id: &str, event: &NewEvent) 
     Client::new(CALENDAR_BASE, &oauth::access_token(account)?).create_event(calendar_id, event, events::local_zone())
 }
 
+fn calendar_client(account: &MailAccount) -> Result<Client, String> {
+    Ok(Client::new(CALENDAR_BASE, &oauth::access_token(account)?))
+}
+
+pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<(), String> {
+    let body = change_json(change, events::local_zone());
+    calendar_client(account)?.change("PATCH", &event_path(event, scope), Some(&body)).map(drop)
+}
+
+pub fn delete_event(account: &MailAccount, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
+    calendar_client(account)?.delete_event(event, scope)
+}
+
+pub fn respond_event(account: &MailAccount, event: &CalendarEvent, response: EventResponse) -> Result<(), String> {
+    calendar_client(account)?.respond(&event_path(event, EventScope::Series), response)
+}
+
+pub fn answer_invitation(account: &MailAccount, uid: &str, response: EventResponse) -> Result<(), String> {
+    calendar_client(account)?.answer_invitation(uid, response)
+}
+
+/// Contesta por correo una invitacion cuyo calendario no lleva Google.
+pub fn send_event_reply(account: &MailAccount, reply: &smtp::EventReply<'_>) -> Result<(), String> {
+    Client::for_account(account)?.send_raw(&smtp::build_event_reply(account, reply)?.formatted())
+}
+
 fn calendar_from_json(account_id: &str, value: &Value) -> CalendarInfo {
     let text = |key: &str| value[key].as_str().unwrap_or_default().trim();
     let name = [text("summaryOverride"), text("summary")].into_iter().find(|name| !name.is_empty()).unwrap_or("Calendario");
@@ -210,6 +236,46 @@ fn calendar_from_json(account_id: &str, value: &Value) -> CalendarInfo {
         can_edit: matches!(text("accessRole"), "owner" | "writer"),
         is_default: value["primary"].as_bool().unwrap_or(false),
     }
+}
+
+fn google_response(status: &str) -> Option<&'static str> {
+    match status {
+        "accepted" => Some("accepted"),
+        "declined" => Some("declined"),
+        "tentative" => Some("tentativelyAccepted"),
+        _ => None,
+    }
+}
+
+/// Cuerpo de `PATCH`: solo lo cambiado. Google mezcla lo nuevo con lo que hay, asi que al pasar de
+/// hora a todo el dia, o al reves, hay que vaciar el otro campo.
+fn change_json(change: &EventChange, zone: chrono_tz::Tz) -> Value {
+    let mut body = json!({});
+    if let Some(title) = &change.title {
+        body["summary"] = json!(title.trim());
+    }
+    if let Some(location) = &change.location {
+        body["location"] = json!(location.trim());
+    }
+    if let Some(times) = &change.times {
+        let moment = |value: chrono::NaiveDateTime| {
+            if times.all_day {
+                json!({"date": value.date().to_string(), "dateTime": null, "timeZone": null})
+            } else {
+                json!({"date": null, "dateTime": value.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": zone.name()})
+            }
+        };
+        body["start"] = moment(times.start);
+        body["end"] = moment(times.end);
+    }
+    body
+}
+
+/// Direccion de un evento, o de su serie entera. Los cambios avisan a los invitados.
+fn event_path(event: &CalendarEvent, scope: EventScope) -> String {
+    let own = event.id.strip_prefix(&event.calendar_id).and_then(|rest| rest.strip_prefix('/')).unwrap_or(&event.id);
+    let id = if scope == EventScope::Series && !event.series_id.is_empty() { &event.series_id } else { own };
+    format!("/calendars/{}/events/{}?sendUpdates=all", encode(&event.calendar_id), encode(id))
 }
 
 /// `None` si no es un evento que mostrar: los cancelados y la marca de «desde donde trabajo».
@@ -236,13 +302,7 @@ fn event_from_json(value: &Value, calendar: &CalendarInfo) -> Option<CalendarEve
         .map(|item| EventAttendee {
             name: text(&item["displayName"]),
             email: text(&item["email"]),
-            response: match item["responseStatus"].as_str().unwrap_or_default() {
-                "accepted" => "accepted",
-                "declined" => "declined",
-                "tentative" => "tentativelyAccepted",
-                _ => "none",
-            }
-            .to_string(),
+            response: google_response(item["responseStatus"].as_str().unwrap_or_default()).unwrap_or("none").to_string(),
             kind: if item["resource"].as_bool() == Some(true) {
                 "resource"
             } else if item["optional"].as_bool() == Some(true) {
@@ -253,6 +313,9 @@ fn event_from_json(value: &Value, calendar: &CalendarInfo) -> Option<CalendarEve
             .to_string(),
         })
         .collect();
+    let me = value["attendees"].as_array().into_iter().flatten().find(|item| item["self"].as_bool() == Some(true));
+    // Un evento sin organizador es del propio calendario.
+    let is_organizer = value["organizer"].is_null() || value["organizer"]["self"].as_bool() == Some(true);
     let video = value["conferenceData"]["entryPoints"]
         .as_array()
         .into_iter()
@@ -277,6 +340,18 @@ fn event_from_json(value: &Value, calendar: &CalendarInfo) -> Option<CalendarEve
         calendar_id: calendar.id.clone(),
         notes: events::clip_notes(&if is_html { crate::store::templates::html_to_text(description) } else { description.to_string() }),
         organizer: person(&value["organizer"]),
+        organizer_email: text(&value["organizer"]["email"]),
+        can_edit: calendar.can_edit
+            && value["locked"].as_bool() != Some(true)
+            && value["eventType"].as_str() != Some("birthday")
+            && (is_organizer || value["guestsCanModify"].as_bool() == Some(true)),
+        can_respond: calendar.can_edit && !is_organizer && me.is_some(),
+        my_response: me
+            .filter(|_| !is_organizer)
+            .and_then(|me| google_response(me["responseStatus"].as_str().unwrap_or_default()))
+            .unwrap_or_default()
+            .to_string(),
+        series_id: text(&value["recurringEventId"]),
         attendees,
         online_url: video.filter(|url| !url.is_empty()).unwrap_or_else(|| text(&value["hangoutLink"])),
         web_link: text(&value["htmlLink"]),
@@ -599,6 +674,40 @@ impl Client {
 
     fn create_event(&self, calendar_id: &str, event: &NewEvent, zone: chrono_tz::Tz) -> Result<(), String> {
         self.post(&format!("/calendars/{}/events", encode(calendar_id)), &new_event_json(event, zone)).map(drop)
+    }
+
+    fn delete_event(&self, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
+        match self.change("DELETE", &event_path(event, scope), None) {
+            // Si ya no esta, es lo que se queria.
+            Err(error) if error == NOT_FOUND || error.contains("Not Found") || error.contains("has been deleted") => Ok(()),
+            result => result.map(drop),
+        }
+    }
+
+    /// Con `attendeesOmitted`, Google cambia solo la respuesta de quien se manda y deja a los demas.
+    fn respond(&self, event_path: &str, response: EventResponse) -> Result<(), String> {
+        let current = self.get(event_path.split('?').next().unwrap_or(event_path))?;
+        let me = current["attendees"].as_array().into_iter().flatten().find(|item| item["self"].as_bool() == Some(true));
+        let email = me.and_then(|me| me["email"].as_str()).ok_or("No estás entre los invitados de esta cita.")?;
+        let status = match response {
+            EventResponse::Accept => "accepted",
+            EventResponse::Tentative => "tentative",
+            EventResponse::Decline => "declined",
+        };
+        let body = json!({"attendeesOmitted": true, "attendees": [{"email": email, "responseStatus": status}]});
+        self.change("PATCH", event_path, Some(&body)).map(drop)
+    }
+
+    fn answer_invitation(&self, uid: &str, response: EventResponse) -> Result<(), String> {
+        let found = self.paged(&format!("/calendars/primary/events?iCalUID={}", encode(uid)), "items")?;
+        // Con excepciones, la serie es la que no pertenece a otra.
+        let event = found
+            .iter()
+            .find(|item| item["recurringEventId"].is_null())
+            .or(found.first())
+            .and_then(|item| item["id"].as_str())
+            .ok_or("Esta invitación no está en tu calendario de Google. Ábrela en Google Calendar para contestarla.")?;
+        self.respond(&format!("/calendars/primary/events/{}?sendUpdates=all", encode(event)), response)
     }
 
     fn list_contacts(&self) -> Result<Vec<ContactCard>, String> {
@@ -1193,6 +1302,53 @@ mod tests {
         assert_eq!(holiday.end_epoch, Some(crate::planner::local_midnight(day("2026-07-10"))));
         let log = log.lock().expect("log");
         assert!(log.iter().any(|request| request.path.contains("singleEvents=true") && request.path.contains("timeMin=2026")));
+    }
+
+    #[test]
+    fn google_events_are_changed_deleted_and_answered() {
+        let calendar = CalendarInfo { id: "ana@x.com".into(), can_edit: true, ..CalendarInfo::default() };
+        let read = |value: Value| event_from_json(&value, &calendar).expect("evento");
+        let guest = read(json!({"id": "e1", "organizer": {"email": "eva@x.com"}, "attendees": [{"email": "ana@x.com", "self": true, "responseStatus": "tentative"}]}));
+        assert_eq!((guest.can_edit, guest.can_respond, guest.my_response.as_str()), (false, true, "tentativelyAccepted"));
+        let mine = read(json!({"id": "e2_1", "recurringEventId": "e2", "organizer": {"email": "ana@x.com", "self": true}}));
+        assert_eq!((mine.can_edit, mine.can_respond, mine.my_response.as_str()), (true, false, ""));
+        assert!(!read(json!({"id": "e3", "eventType": "birthday"})).can_edit);
+
+        let (base, log) = fake_graph(|request| {
+            let body = if request.path.contains("iCalUID=u%40x") {
+                json!({"items": [{"id": "rara", "recurringEventId": "e1"}, {"id": "e1"}]})
+            } else if request.path.contains("iCalUID") {
+                json!({"items": []})
+            } else if request.method == "DELETE" {
+                return (410, json!({"error": {"message": "Resource has been deleted"}}).to_string());
+            } else {
+                json!({"attendees": [{"email": "luis@x.com"}, {"email": "ana+citas@x.com", "self": true}]})
+            };
+            (200, body.to_string())
+        });
+        let client = Client::new(&base, "t");
+        let day: chrono::NaiveDate = "2026-07-06".parse().expect("dia");
+        let times = |all_day| crate::model::EventTimes {
+            start: day.and_hms_opt(0, 0, 0).expect("hora"),
+            end: day.succ_opt().and_then(|day| day.and_hms_opt(0, 0, 0)).expect("hora"),
+            all_day,
+        };
+        let change = |all_day| change_json(&EventChange { times: Some(times(all_day)), ..EventChange::default() }, chrono_tz::Tz::Europe__Madrid);
+        assert_eq!(change(true)["end"], json!({"date": "2026-07-07", "dateTime": null, "timeZone": null}));
+        assert_eq!(change(false)["start"], json!({"date": null, "dateTime": "2026-07-06T00:00:00", "timeZone": "Europe/Madrid"}));
+        assert_eq!(event_path(&mine, EventScope::One), "/calendars/ana%40x.com/events/e2_1?sendUpdates=all");
+        assert_eq!(event_path(&mine, EventScope::Series), "/calendars/ana%40x.com/events/e2?sendUpdates=all");
+        assert_eq!(client.delete_event(&mine, EventScope::One), Ok(()));
+
+        client.answer_invitation("u@x", EventResponse::Accept).expect("respuesta");
+        assert!(client.answer_invitation("otra", EventResponse::Accept).unwrap_err().contains("Google Calendar"));
+        let log = log.lock().expect("log");
+        let sent = log.iter().find(|request| request.method == "PATCH").expect("cambio");
+        assert!(sent.path.ends_with("/calendars/primary/events/e1?sendUpdates=all"), "{}", sent.path);
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent.body).expect("json"),
+            json!({"attendeesOmitted": true, "attendees": [{"email": "ana+citas@x.com", "responseStatus": "accepted"}]})
+        );
     }
 
     #[test]

@@ -19,6 +19,8 @@ van en hilos propios, de modo que la ventana no se bloquea nunca.
 - `calendar_views.rs`: vista de Calendario (columna lateral, día, semana, mes, año y detalle).
 - `pim_views.rs`: vistas de Tareas y Contactos.
 - `quick_add.rs`: alta rápida en lenguaje natural (español e inglés), sin efectos y determinista.
+- `store/event_edit.rs` y `event_views.rs`: editar, mover y borrar eventos, y contestar invitaciones desde el calendario y el correo.
+- `connectors/ical/edit.rs`: cambios sobre un iCalendar existente, línea a línea, sin perder lo que no se entiende.
 - `store/calendar.rs`: carga de calendarios de todas las cuentas, calendarios visibles, conjuntos y alta rápida.
 - `native.rs`: las pocas llamadas a WinUI que Reactor no publica.
 - `model.rs`: tipos de dominio y validacion.
@@ -213,7 +215,7 @@ en `127.0.0.1`. `FLUENT_MAIL_DATA_DIR` redirige los datos a otra carpeta.
 | Reglas | Clasificación local, preferencias, correcciones y vistas personalizadas | Reglas que muevan, marquen o archiven mensajes |
 | Privacidad | Imágenes remotas bloqueadas por defecto, texto seguro y aviso al abrir enlaces sospechosos | Validación en WebView2 con una colección de mensajes reales |
 | Contactos | Listas y autocompletado con cuentas compatibles | CardDAV, edición local y detección de duplicados |
-| Calendario | Día, semana, mes y año; varios calendarios con color; conjuntos; lista de próximos; detalle con asistentes y videollamada; alta rápida en lenguaje natural que crea eventos y tareas; recordatorios | Editar, mover y borrar eventos, responder invitaciones, importar ICS, zonas horarias por evento y viaje |
+| Calendario | Día, semana, mes y año; varios calendarios con color; conjuntos; lista de próximos; detalle con asistentes y videollamada; alta rápida en lenguaje natural que crea eventos y tareas; editar, mover y borrar eventos; responder invitaciones; recordatorios | Mover arrastrando, cambiar invitados, importar ICS, zonas horarias por evento y viaje |
 | Windows 11 | Ventanas independientes y atajos | Registro como cliente predeterminado, asociación EML y menú Compartir |
 | Migración | Lectura local y exportación EML, copia JSON de ajustes | Importar EML/MBOX al buzón, restaurar copias y migrar perfiles |
 

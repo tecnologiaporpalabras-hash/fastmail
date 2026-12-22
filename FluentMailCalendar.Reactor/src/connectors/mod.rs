@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::model::{
-    AccountProvider, CalendarEvent, CalendarInfo, ContactCard, Draft, FolderRole, MailAccount, MailFolder, MailMessage, NewEvent, TaskItem, TaskList,
+    AccountProvider, CalendarEvent, CalendarInfo, ContactCard, Draft, EventChange, EventResponse, EventScope, FolderRole, Invitation, MailAccount, MailFolder, MailMessage, NewEvent, TaskItem, TaskList,
     MessageBody, ServiceSource,
 };
 use crate::presets;
@@ -586,6 +586,85 @@ pub fn create_event(account: &MailAccount, calendar_id: &str, event: &NewEvent) 
         }
         Some(Backend::CalDav) => caldav::create_event(account, calendar_id, event),
         Some(Backend::ThisPc) | None => Err(NO_CALENDAR.to_string()),
+    }
+}
+
+/// Permiso de escritura del calendario, si la cuenta lo pide.
+fn writable_calendar(account: &MailAccount) -> Result<Backend, String> {
+    let backend = calendar_backend(account).filter(|backend| *backend != Backend::ThisPc).ok_or(NO_CALENDAR)?;
+    if matches!(backend, Backend::Microsoft | Backend::Google) {
+        oauth::require_calendar_write(account)?;
+    }
+    Ok(backend)
+}
+
+/// Cambia un evento, o la serie a la que pertenece.
+pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<(), String> {
+    match writable_calendar(account)? {
+        Backend::Microsoft => explain(account, graph::update_event(account, event, change, scope)),
+        Backend::Google => explain(account, gmail::update_event(account, event, change, scope)),
+        _ => caldav::update_event(account, event, change, scope),
+    }
+}
+
+pub fn delete_event(account: &MailAccount, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
+    match writable_calendar(account)? {
+        Backend::Microsoft => explain(account, graph::delete_event(account, event, scope)),
+        Backend::Google => explain(account, gmail::delete_event(account, event, scope)),
+        _ => caldav::delete_event(account, event, scope),
+    }
+}
+
+/// Contesta a una cita del calendario. `Ok` lleva un aviso si no se ha podido avisar a quien organiza.
+pub fn respond_event(account: &MailAccount, event: &CalendarEvent, response: EventResponse) -> Result<Option<String>, String> {
+    match writable_calendar(account)? {
+        Backend::Microsoft => explain(account, graph::respond_event(account, event, response)).map(|()| None),
+        Backend::Google => explain(account, gmail::respond_event(account, event, response)).map(|()| None),
+        _ => Ok(caldav::respond_event(account, event, response)?.and_then(|source| {
+            mail_event_reply(account, &source, &event.organizer_email, &event.title, response)
+                .err()
+                .map(|error| format!("Guardado en tu calendario, pero no se ha podido avisar a quien organiza: {error}"))
+        })),
+    }
+}
+
+/// Contesta a una invitacion recibida por correo. `Ok` lleva un aviso si algo ha quedado a medias.
+pub fn answer_invitation(account: &MailAccount, invitation: &Invitation, response: EventResponse) -> Result<Option<String>, String> {
+    let backend = calendar_backend(account);
+    if !invitation.event_id.is_empty() {
+        oauth::require_calendar_write(account)?;
+        return explain(account, graph::answer_invitation(account, &invitation.event_id, response)).map(|()| None);
+    }
+    if backend == Some(Backend::Google) {
+        oauth::require_calendar_write(account)?;
+        return explain(account, gmail::answer_invitation(account, &invitation.uid, response)).map(|()| None);
+    }
+    let mut warning = None;
+    if backend == Some(Backend::CalDav) {
+        match caldav::answer_invitation(account, invitation, response) {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(error) => warning = Some(format!("Respuesta enviada, pero no se ha guardado en tu calendario: {error}")),
+        }
+    }
+    mail_event_reply(account, &invitation.source, &invitation.organizer_email, &invitation.title, response)?;
+    Ok(warning)
+}
+
+/// Avisa por correo a quien organiza, cuando el calendario no lo hace.
+fn mail_event_reply(account: &MailAccount, source: &str, organizer: &str, title: &str, response: EventResponse) -> Result<(), String> {
+    let calendar = ical::edit::reply(source, account.from_address(), &account.display_name, response, chrono::Utc::now())?;
+    let (subject, text) = match response {
+        EventResponse::Accept => ("Aceptada", "He aceptado la invitación."),
+        EventResponse::Tentative => ("Provisional", "Quizá asista; aún no lo sé seguro."),
+        EventResponse::Decline => ("Rechazada", "No podré asistir."),
+    };
+    let subject = format!("{subject}: {title}");
+    let reply = smtp::EventReply { to: organizer, subject: &subject, text, calendar: &calendar };
+    match account.provider {
+        AccountProvider::Gmail => explain(account, gmail::send_event_reply(account, &reply)),
+        AccountProvider::ImapSmtp => explain(account, smtp::send_event_reply(account, &password_for(account)?, &reply)),
+        AccountProvider::Microsoft365 => Err("Microsoft solo contesta las citas de su propio calendario.".to_string()),
     }
 }
 

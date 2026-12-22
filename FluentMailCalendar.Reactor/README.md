@@ -25,6 +25,8 @@ de Windows; sin esa opción se olvidan al cerrar la app.
 - Bandeja unificada con el color de cada cuenta. Abre **Conversación** en el lector para reunir
   los mensajes del hilo, incluidos los de Enviados y los que aún estén en Outlook, Gmail o IMAP.
   Los cuerpos se descargan al abrir cada mensaje.
+- Arrastra el hueco entre las tarjetas (cuentas, lista y lector) para repartir el ancho. Se conserva al cerrar
+  la app, y con doble clic en el divisor vuelve el ancho original.
 - Leer, responder, responder a todos, reenviar, archivar, borrar y marcar como leido, también en lote.
 - Redactar con Para, CC, CCO, firma, adjuntos y borrador guardado automaticamente.
 - Guardar adjuntos en Descargas.
@@ -46,6 +48,9 @@ de Windows; sin esa opción se olvidan al cerrar la app.
   tiene un mini mes con puntos por calendario, la lista de próximos agrupada por día y las casillas para
   ver u ocultar cada calendario. Los **conjuntos** guardan qué calendarios se ven («Trabajo», «Casa»...)
   y se aplican con un clic. Las tareas con fecha aparecen junto a los eventos.
+- **Editar eventos y contestar invitaciones:** en el detalle de un evento, **Editar** cambia título, lugar, día y hora, y
+  **Borrar** pregunta antes (en una serie, solo esa cita o todas). Las invitaciones se aceptan, se dejan en «quizá» o se
+  rechazan desde el calendario o desde el propio correo. El aviso a los demás lo manda el calendario o, si no sabe, Pulse Mail por correo.
 - **Calendario y tareas, donde quieras:** cada cuenta elige en Configuración › Cuentas si usa los de su proveedor,
   un servidor CalDAV (iCloud, Fastmail, Yahoo, GMX, Zoho, Nextcloud o el tuyo) o, para las tareas, este equipo.
   Una cuenta de Microsoft puede, por ejemplo, guardar sus tareas en Nextcloud.
@@ -99,7 +104,9 @@ de Windows; sin esa opción se olvidan al cerrar la app.
 - Microsoft no ofrece CalDAV, y Google solo el calendario: para usar CalDAV con esas cuentas hace falta otro
   servidor. Apple tampoco da Recordatorios por CalDAV. Los servidores que solo admiten Digest no funcionan.
 - Los contactos se sincronizan solo con Microsoft y Google.
-- El alta rápida no invita a nadie (el proveedor enviaría las invitaciones por correo) ni edita o borra eventos.
+- El alta rápida no invita a nadie (el proveedor enviaría las invitaciones por correo), y al editar un evento no se cambian sus invitados ni sus notas.
+- De una serie entera se cambian el título y el lugar; la fecha y la hora, cita a cita. Al contestar a una serie, la respuesta vale para todas sus citas.
+- Una invitación de Microsoft descargada antes de la versión que las muestra no enseña los botones en el correo; se puede contestar desde el calendario.
 
 ## Compilar y ejecutar
 

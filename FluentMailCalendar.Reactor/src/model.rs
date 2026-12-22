@@ -192,6 +192,118 @@ pub struct MessageBody {
     pub html: Option<String>,
     pub has_remote_images: bool,
     pub attachments: Vec<AttachmentInfo>,
+    /// La cita que trae el correo, si es una invitacion o su cancelacion.
+    #[serde(default)]
+    pub invitation: Option<Invitation>,
+    /// Los cuerpos guardados antes de entender las invitaciones no lo llevan.
+    #[serde(default)]
+    pub invitation_checked: bool,
+}
+
+impl MessageBody {
+    /// Guardado por una version que no buscaba invitaciones y con un adjunto que puede serlo.
+    pub fn may_hide_invitation(&self) -> bool {
+        !self.invitation_checked
+            && self.attachments.iter().any(|file| {
+                let name = file.name.to_ascii_lowercase();
+                name.ends_with(".ics") || name.starts_with("adjunto-")
+            })
+    }
+}
+
+/// Cita que llega por correo.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Invitation {
+    pub uid: String,
+    pub title: String,
+    pub start_epoch: Option<i64>,
+    pub end_epoch: Option<i64>,
+    pub all_day: bool,
+    pub location: String,
+    pub organizer: String,
+    pub organizer_email: String,
+    pub recurring: bool,
+    /// Quien organiza la ha anulado: no hay nada que contestar.
+    pub cancelled: bool,
+    /// Lo contestado, como en `EventAttendee::response`; vacio si aun no se ha contestado.
+    pub response: String,
+    /// Evento de Microsoft al que se refiere; con los demas se busca por `uid`.
+    pub event_id: String,
+    /// El iCalendar recibido, para contestar por correo o guardarlo en CalDAV.
+    pub source: String,
+}
+
+/// Lo que se contesta a una invitacion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventResponse {
+    Accept,
+    Tentative,
+    Decline,
+}
+
+impl EventResponse {
+    pub const ALL: [Self; 3] = [Self::Accept, Self::Tentative, Self::Decline];
+
+    /// Como se guarda en `EventAttendee::response`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Accept => "accepted",
+            Self::Tentative => "tentativelyAccepted",
+            Self::Decline => "declined",
+        }
+    }
+
+    pub fn button(self) -> &'static str {
+        match self {
+            Self::Accept => "Aceptar",
+            Self::Tentative => "Quizá",
+            Self::Decline => "Rechazar",
+        }
+    }
+
+    /// Como sigue a «Has…».
+    pub fn done(self) -> &'static str {
+        match self {
+            Self::Accept => "aceptado",
+            Self::Tentative => "contestado «quizá»",
+            Self::Decline => "rechazado",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.id() == id)
+    }
+}
+
+/// A que parte de una serie afecta un cambio. En un evento suelto da igual.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EventScope {
+    #[default]
+    One,
+    Series,
+}
+
+/// Solo lo que se ha cambiado de un evento: lo demas ni se manda ni se toca.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventChange {
+    pub title: Option<String>,
+    pub location: Option<String>,
+    pub times: Option<EventTimes>,
+}
+
+/// Hora local, sin zona. El fin, excluido, como en `NewEvent`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EventTimes {
+    pub start: chrono::NaiveDateTime,
+    pub end: chrono::NaiveDateTime,
+    pub all_day: bool,
+}
+
+impl EventChange {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -212,7 +324,16 @@ pub struct CalendarEvent {
     /// Texto del evento (Graph lo da en texto plano), recortado.
     pub notes: String,
     pub organizer: String,
+    pub organizer_email: String,
     pub attendees: Vec<EventAttendee>,
+    /// Se puede cambiar y borrar: es propio y el calendario lo permite.
+    pub can_edit: bool,
+    /// Es una invitacion de otra persona que se puede contestar.
+    pub can_respond: bool,
+    /// Lo que ha contestado el usuario, con los valores de `EventAttendee::response`.
+    pub my_response: String,
+    /// Serie a la que pertenece, en Microsoft y Google.
+    pub series_id: String,
     /// Enlace de la reunion en linea que declara el servidor (Teams, Skype...).
     pub online_url: String,
     /// Enlace al evento en la web del proveedor.
@@ -711,6 +832,9 @@ pub struct UserSettings {
     /// Filas de una sola linea, sin la vista previa.
     pub compact_list: bool,
     pub hide_folder_pane: bool,
+    /// Anchos elegidos al arrastrar los divisores; sin valor, los de siempre (`layout`).
+    pub folders_width: Option<f64>,
+    pub list_width: Option<f64>,
     /// La cinta enseña solo sus pestanas hasta pulsar una, como en Office.
     pub ribbon_tabs_only: bool,
     /// Imagen de fondo: una de `backdrop::PRESETS`, `propia:archivo` o vacio.
@@ -790,6 +914,8 @@ impl Default for UserSettings {
             sort_reverse: false,
             compact_list: false,
             hide_folder_pane: false,
+            folders_width: None,
+            list_width: None,
             ribbon_tabs_only: false,
             background: "pulse".to_string(),
             background_strength: 35,

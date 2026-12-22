@@ -24,6 +24,14 @@ pub struct CalendarUi {
     pub needs_access: Vec<String>,
     /// Nombre del conjunto que se esta guardando; `None` si no se esta guardando.
     pub new_set_name: Option<String>,
+    /// Evento que se esta cambiando.
+    pub editor: Option<super::event_edit::EventEditor>,
+    /// Evento por el que se pregunta antes de borrarlo.
+    pub confirm_delete: Option<CalendarEvent>,
+    /// Se esta borrando un evento o contestando una invitacion.
+    pub working: bool,
+    /// Resultado de lo ultimo que se hizo con el evento elegido.
+    pub event_notice: Option<Notice>,
 }
 
 /// Donde acabara lo que se escribe en el alta rapida.
@@ -267,7 +275,14 @@ pub fn toggle_calendar_tasks() {
 
 /// `key` es la de `CalendarEvent::key`: el ID solo no es unico entre cuentas.
 pub fn select_event(key: Option<String>) {
-    mutate(|state| state.selected_event = key);
+    mutate(|state| {
+        if state.selected_event != key {
+            state.cal.event_notice = None;
+            // Con un cambio guardandose, el formulario espera a saber si ha salido bien.
+            state.cal.editor = state.cal.editor.take().filter(|editor| editor.saving);
+        }
+        state.selected_event = key;
+    });
 }
 
 // ---------- Calendarios visibles y conjuntos ----------

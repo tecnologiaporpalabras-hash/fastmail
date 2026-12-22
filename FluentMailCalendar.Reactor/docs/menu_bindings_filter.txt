@@ -21,3 +21,8 @@ Microsoft::UI::Xaml::Controls::IScrollViewer::{get_HorizontalOffset, get_Scrolla
 Microsoft::UI::Xaml::Input::IPointerRoutedEventArgs::{GetCurrentPoint, put_Handled}
 Microsoft::UI::Input::IPointerPoint::get_Properties
 Microsoft::UI::Input::IPointerPointProperties::{get_MouseWheelDelta, get_IsHorizontalMouseWheel}
+Microsoft::UI::Xaml::Controls::IGrid::get_ColumnDefinitions
+Microsoft::UI::Xaml::Controls::IColumnDefinition::put_Width
+Microsoft::UI::Xaml::IUIElementProtected::put_ProtectedCursor
+Microsoft::UI::Input::IInputSystemCursorStatics::Create
+Microsoft::UI::Input::InputSystemCursorShape

@@ -4,6 +4,7 @@ mod ai_views;
 mod backdrop;
 mod briefing_view;
 mod calendar_views;
+mod event_views;
 mod connectors;
 mod digest_view;
 mod gestures;
@@ -20,6 +21,7 @@ mod codes;
 mod fluent;
 mod notify;
 mod perf;
+mod panes;
 mod photos;
 mod pim_views;
 mod popout;
@@ -309,7 +311,7 @@ fn mail_view(state: &AppState) -> Element {
 
     let composing = state.compose.open && !state.compose.popped;
     let reading = composing || state.selected_message().is_some() || state.external_mail.is_some();
-    let columns = layout::columns(layout::width(), state.settings.hide_folder_pane, state.settings.show_my_day, reading);
+    let columns = layout::columns(layout::width(), layout::Panes::of(&state.settings), reading);
     let length = |width: Option<f64>| width.map_or(GridLength::Star(1.0), GridLength::Pixel);
     let settings = &state.settings;
     let shown = |visible: bool, build: &dyn Fn() -> Element| if visible { build() } else { Element::Empty };
@@ -321,6 +323,8 @@ fn mail_view(state: &AppState) -> Element {
         backdrop::pane(mail_list_pane(state), settings).grid_column(2),
         backdrop::pane(right_panel, settings).grid_column(3),
         border(shown(columns.my_day > 0.0, &|| backdrop::pane(my_day_panel(state), settings).into())).grid_column(4),
+        panes::splitter(layout::Pane::Folders, columns),
+        panes::splitter(layout::Pane::List, columns),
     ))
     .columns([
         GridLength::Pixel(0.0),
@@ -359,7 +363,7 @@ fn folders_overlay(state: &AppState) -> Element {
     }
     let dismiss = border(Element::Empty).background(Color::transparent()).on_tapped(store::toggle_folders_overlay);
     let card = border(accounts_sidebar(state))
-        .width(280.0)
+        .width(layout::FOLDERS_OVERLAY)
         .horizontal_alignment(HorizontalAlignment::Left)
         .margin(Thickness { left: 8.0, top: 3.0, right: 0.0, bottom: 8.0 })
         .corner_radius(8.0)
@@ -784,7 +788,9 @@ fn folder_tree(state: &AppState, account: &MailAccount, folders: &[MailFolder]) 
                 } else {
                     Element::Empty
                 };
-                let name = text_block(folder.name.clone())
+                // Con el panel estrecho, el nombre se recorta en vez de saltar de linea.
+                let room = layout::folders_width(layout::Panes::of(&state.settings)) - 82.0 - if unread > 0 { 28.0 } else { 0.0 };
+                let name = line(layout::clip(&folder.name, room, 13.0))
                     .font_size(13.0)
                     .vertical_alignment(VerticalAlignment::Center);
                 border(
@@ -803,6 +809,7 @@ fn folder_tree(state: &AppState, account: &MailAccount, folders: &[MailFolder]) 
                 } else {
                     BrushBinding::from(Color::transparent())
                 })
+                .tooltip(folder.name.clone())
                 .on_tapped(move || store::select_folder(&account_id, &folder_id))
                 .into()
             })
@@ -1137,7 +1144,7 @@ fn mail_list(state: &AppState, messages: &[(&str, &MailMessage)], syncing: bool)
     }
 
     let now = Local::now();
-    let width = layout::list_width();
+    let width = layout::list_width(layout::Panes::of(&state.settings));
     let color = selection_color(state);
     let mut rows: Vec<Element> = Vec::with_capacity(messages.len() + 8);
     let mut current_group = String::new();
@@ -1801,7 +1808,7 @@ fn reading_pane(state: &AppState) -> Element {
         .selectable()
         .vertical_alignment(VerticalAlignment::Center);
     let chips = smart_views::reader_chips(state, Element::Empty);
-    let wide = layout::reader_width(state.settings.hide_folder_pane, state.settings.show_my_day) >= 760.0;
+    let wide = layout::reader_width(layout::Panes::of(&state.settings)) >= 760.0;
     let (recipients_row, chips_row): (Element, Element) = if wide {
         (
             grid((recipients_text, border(chips).horizontal_alignment(HorizontalAlignment::Right).grid_column(1)))
@@ -1866,6 +1873,7 @@ fn reading_pane(state: &AppState) -> Element {
             .column_spacing(10.0),
             scam_bar(state, &state.selected_account_id, message),
             junk_bar(state, &state.selected_account_id, message),
+            event_views::invitation_card(state, &state.selected_account_id, message),
             thread_details(state),
             ai_views::insight_card(state),
             ai_views::reply_card(state),
@@ -4225,6 +4233,44 @@ mod tests {
         for mode in planner::CalendarMode::ALL {
             let mut state = planned.clone();
             state.calendar_mode = mode;
+            views.push(state);
+        }
+        // Un evento propio de una serie: con sus botones, la pregunta de borrado y el formulario.
+        let mut own = planned.clone();
+        own.calendar_events[1].can_edit = true;
+        own.calendar_events[1].recurring = true;
+        own.cal.confirm_delete = Some(own.calendar_events[1].clone());
+        views.push(own.clone());
+        for (series, all_day) in [(false, false), (false, true), (true, false)] {
+            let mut state = own.clone();
+            state.cal.editor = Some(store::event_edit::EventEditor {
+                event: own.calendar_events[1].clone(),
+                series,
+                all_day,
+                error: Some("El fin no puede ser anterior al inicio.".into()),
+                ..Default::default()
+            });
+            views.push(state);
+        }
+        // Y una invitacion, en el calendario y en el correo.
+        for response in ["", "accepted"] {
+            let mut state = with_body.clone();
+            state.calendar_events = planned.calendar_events.clone();
+            state.selected_event = planned.selected_event.clone();
+            state.calendar_events[1].can_respond = true;
+            state.calendar_events[1].my_response = response.into();
+            for body in state.bodies.values_mut() {
+                if let BodyState::Loaded(body) = body {
+                    std::sync::Arc::make_mut(body).invitation = Some(model::Invitation {
+                        title: "Comité".into(),
+                        organizer_email: "eva@example.com".into(),
+                        start_epoch: Some(at(9)),
+                        end_epoch: Some(at(10)),
+                        response: response.into(),
+                        ..Default::default()
+                    });
+                }
+            }
             views.push(state);
         }
         let mut in_list = planned.clone();

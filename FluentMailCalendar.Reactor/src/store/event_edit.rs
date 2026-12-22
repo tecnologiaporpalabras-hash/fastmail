@@ -1,0 +1,505 @@
+//! Cambiar, mover y borrar eventos, y contestar invitaciones desde el calendario o desde el correo.
+
+use std::sync::Arc;
+
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+
+use super::calendar::refresh_calendar;
+use super::{AppState, BodyState, Notice, Severity, body_key, mutate, read, set_notice, spawn};
+use crate::model::{CalendarEvent, EventChange, EventResponse, EventScope, EventTimes, FolderRole, Invitation, MailAccount, MailMessage};
+use crate::{connectors, planner, storage};
+
+/// Lo escrito en el formulario. Fechas y horas son texto hasta que se guarda.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventEditor {
+    pub event: CalendarEvent,
+    pub title: String,
+    pub location: String,
+    pub all_day: bool,
+    pub start_day: String,
+    pub start_time: String,
+    pub end_day: String,
+    pub end_time: String,
+    /// Cambiar la serie entera: entonces solo el nombre y el sitio.
+    pub series: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+    /// Como estaba, para mandar solo lo que cambie.
+    pub before: (String, String, Option<EventTimes>),
+    /// Ultimo comienzo valido: al cambiarlo, el fin se mueve lo mismo.
+    pub anchor: Option<NaiveDateTime>,
+}
+
+fn single_line(text: &str) -> String {
+    text.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+fn day_text(day: NaiveDate) -> String {
+    day.format("%d/%m/%Y").to_string()
+}
+
+fn time_text(time: NaiveTime) -> String {
+    format!("{}:{:02}", time.hour(), time.minute())
+}
+
+/// «14/12/2026», «14-12-26» o «14/12», que es de este año.
+fn parse_day(text: &str) -> Option<NaiveDate> {
+    let parts: Vec<i32> = text.trim().split(['/', '-', '.']).map(|part| part.trim().parse().ok()).collect::<Option<_>>()?;
+    let (day, month, year) = match parts.as_slice() {
+        [day, month] => (*day, *month, Local::now().year()),
+        [day, month, year @ 0..=99] => (*day, *month, 2000 + year),
+        [day, month, year @ 1900..=2999] => (*day, *month, *year),
+        _ => return None,
+    };
+    NaiveDate::from_ymd_opt(year, u32::try_from(month).ok()?, u32::try_from(day).ok()?)
+}
+
+/// «9», «9:30» o «9.30».
+fn parse_time(text: &str) -> Option<NaiveTime> {
+    let text = text.trim();
+    let (hour, minute) = text.split_once([':', '.']).unwrap_or((text, "0"));
+    NaiveTime::from_hms_opt(hour.trim().parse().ok()?, minute.trim().parse().ok()?, 0)
+}
+
+fn local(epoch: i64) -> Option<NaiveDateTime> {
+    Local.timestamp_opt(epoch, 0).single().map(|value| value.naive_local())
+}
+
+fn epoch(value: NaiveDateTime) -> i64 {
+    Local
+        .from_local_datetime(&value)
+        .earliest()
+        .map_or_else(|| planner::local_midnight(value.date()) + i64::from(value.time().num_seconds_from_midnight()), |found| found.timestamp())
+}
+
+impl EventEditor {
+    fn new(event: &CalendarEvent) -> Self {
+        let start = event.start_epoch.and_then(local).unwrap_or_default();
+        let end = event.end_epoch.and_then(local).unwrap_or(start).max(start);
+        // Se escribe el ultimo dia, no el siguiente.
+        let last = if event.all_day { (end - Duration::days(1)).max(start) } else { end };
+        let mut editor = Self {
+            event: event.clone(),
+            title: single_line(&event.title),
+            location: single_line(&event.location),
+            all_day: event.all_day,
+            start_day: day_text(start.date()),
+            start_time: time_text(if event.all_day { NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default() } else { start.time() }),
+            end_day: day_text(last.date()),
+            end_time: time_text(if event.all_day { NaiveTime::from_hms_opt(10, 0, 0).unwrap_or_default() } else { end.time() }),
+            ..Self::default()
+        };
+        editor.before = (editor.title.clone(), editor.location.clone(), editor.times().ok());
+        editor.anchor = editor.start();
+        editor
+    }
+
+    fn start(&self) -> Option<NaiveDateTime> {
+        Some(parse_day(&self.start_day)?.and_time(parse_time(&self.start_time)?))
+    }
+
+    fn end(&self) -> Option<NaiveDateTime> {
+        Some(parse_day(&self.end_day)?.and_time(parse_time(&self.end_time)?))
+    }
+
+    fn times(&self) -> Result<EventTimes, String> {
+        let first = parse_day(&self.start_day).ok_or("Escribe el día de inicio como 14/12/2026.")?;
+        let last = parse_day(&self.end_day).ok_or("Escribe el día de fin como 14/12/2026.")?;
+        let (start, end) = if self.all_day {
+            (first.and_time(NaiveTime::MIN), (last + Duration::days(1)).and_time(NaiveTime::MIN))
+        } else {
+            (
+                first.and_time(parse_time(&self.start_time).ok_or("Escribe la hora de inicio como 9:30.")?),
+                last.and_time(parse_time(&self.end_time).ok_or("Escribe la hora de fin como 9:30.")?),
+            )
+        };
+        if end < start || (self.all_day && end == start) {
+            return Err("El fin no puede ser anterior al inicio.".to_string());
+        }
+        Ok(EventTimes { start, end, all_day: self.all_day })
+    }
+
+    /// Tras cambiar el comienzo, el fin conserva la duracion.
+    fn follow_start(&mut self) {
+        let Some(start) = self.start() else { return };
+        if let Some(before) = self.anchor.replace(start)
+            && let Some(end) = self.end().and_then(|end| end.checked_add_signed(start - before))
+        {
+            self.end_day = day_text(end.date());
+            self.end_time = time_text(end.time());
+        }
+    }
+
+    pub fn shift_days(&mut self, days: i64) {
+        if let Some(day) = parse_day(&self.start_day).and_then(|day| day.checked_add_signed(Duration::days(days))) {
+            self.start_day = day_text(day);
+            self.follow_start();
+        }
+    }
+
+    pub fn change(&self) -> Result<EventChange, String> {
+        if self.title.trim().is_empty() {
+            return Err("Escribe un título.".to_string());
+        }
+        let times = if self.series { None } else { Some(self.times()?).filter(|times| Some(*times) != self.before.2) };
+        Ok(EventChange {
+            title: (self.title != self.before.0).then(|| self.title.trim().to_string()),
+            location: (self.location != self.before.1).then(|| self.location.trim().to_string()),
+            times,
+        })
+    }
+}
+
+impl AppState {
+    /// Una cita anulada por otro tampoco se puede cambiar, pero si quitar del calendario.
+    pub fn can_delete(&self, event: &CalendarEvent) -> bool {
+        event.account_id.is_empty()
+            || event.can_edit
+            || (event.cancelled && self.cal.calendars.iter().any(|calendar| calendar.key() == event.calendar_key() && calendar.can_edit))
+    }
+
+    pub fn can_edit(&self, event: &CalendarEvent) -> bool {
+        event.account_id.is_empty() || (event.can_edit && !event.cancelled)
+    }
+
+    /// Por que no se debe contestar esa invitacion, o `None` si se puede.
+    pub fn invitation_refusal(&self, account: &MailAccount, message: &MailMessage, invitation: &Invitation) -> Option<&'static str> {
+        let folder = self.mail.get(&account.id).and_then(|mail| mail.folders.iter().find(|folder| folder.id == message.display_folder()));
+        if invitation.cancelled {
+            Some("Quien la organiza ha anulado esta cita.")
+        } else if invitation.organizer_email.eq_ignore_ascii_case(account.from_address()) {
+            Some("La organizas tú.")
+        } else if self.scam_blocks(&body_key(&account.id, &message.id)) {
+            Some("No se puede contestar porque este correo parece una estafa.")
+        } else if folder.is_some_and(|folder| folder.role == FolderRole::Junk) {
+            Some("Está en No deseado: contestar confirmaría tu dirección. Muévelo a la bandeja de entrada para responder.")
+        } else {
+            None
+        }
+    }
+}
+
+fn account_of(event: &CalendarEvent) -> Option<MailAccount> {
+    read(|state| state.settings.accounts.iter().find(|account| account.id == event.account_id).cloned())
+}
+
+// ---------- Cambiar ----------
+
+pub fn edit_event(event: &CalendarEvent) {
+    mutate(|state| {
+        state.cal.event_notice = None;
+        state.cal.editor = Some(EventEditor::new(event));
+    });
+}
+
+pub fn cancel_edit() {
+    mutate(|state| state.cal.editor = None);
+}
+
+/// Cambia un campo. Si no cambia nada no se avisa: las casillas tambien llaman al recibir su valor.
+pub fn update_editor(change: impl FnOnce(&mut EventEditor)) {
+    let Some(mut editor) = read(|state| state.cal.editor.clone()).filter(|editor| !editor.saving) else { return };
+    let before = editor.clone();
+    change(&mut editor);
+    if editor.start_day != before.start_day || editor.start_time != before.start_time {
+        editor.follow_start();
+    }
+    if editor != before {
+        editor.error = None;
+        mutate(|state| state.cal.editor = Some(editor));
+    }
+}
+
+pub fn save_edit() {
+    let Some(editor) = read(|state| state.cal.editor.clone()).filter(|editor| !editor.saving) else { return };
+    let change = match editor.change() {
+        Ok(change) if change.is_empty() => return cancel_edit(),
+        Ok(change) => change,
+        Err(error) => {
+            return mutate(|state| {
+                if let Some(editor) = &mut state.cal.editor {
+                    editor.error = Some(error);
+                }
+            });
+        }
+    };
+    let event = editor.event.clone();
+    if event.account_id.is_empty() {
+        mutate(|state| {
+            state.cal.editor = None;
+            if let Some(found) = state.local_events.iter_mut().find(|found| found.key() == event.key()) {
+                apply_change(found, &change);
+            }
+        });
+        return;
+    }
+    let Some(account) = account_of(&event) else { return };
+    let scope = if editor.series { EventScope::Series } else { EventScope::One };
+    mutate(|state| {
+        if let Some(editor) = &mut state.cal.editor {
+            editor.saving = true;
+            editor.error = None;
+        }
+    });
+    spawn("edit-event", move || {
+        let result = connectors::update_event(&account, &event, &change, scope);
+        let saved = result.is_ok();
+        mutate(|state| match result {
+            Ok(()) => {
+                state.cal.editor = None;
+                state.cal.event_notice = Some(Notice::new(Severity::Success, "Cambios guardados."));
+                // Lo cambiado se ve ya; la recarga trae lo demas.
+                if let Some(found) = state.calendar_events.iter_mut().find(|found| found.key() == event.key()) {
+                    apply_change(found, &change);
+                }
+                if let Some(times) = change.times {
+                    state.calendar_day = Some(times.start.date());
+                }
+            }
+            Err(error) => {
+                note_consent(state, &account.id, &error);
+                if let Some(editor) = &mut state.cal.editor {
+                    editor.saving = false;
+                    editor.error = Some(error);
+                }
+            }
+        });
+        if saved {
+            refresh_calendar();
+        }
+    });
+}
+
+fn apply_change(event: &mut CalendarEvent, change: &EventChange) {
+    if let Some(title) = &change.title {
+        event.title = title.clone();
+    }
+    if let Some(location) = &change.location {
+        event.location = location.clone();
+    }
+    if let Some(times) = &change.times {
+        event.all_day = times.all_day;
+        event.start_epoch = Some(epoch(times.start));
+        event.end_epoch = Some(epoch(times.end));
+        event.time = connectors::events::time_text(event.start_epoch, event.end_epoch, event.all_day);
+    }
+}
+
+fn note_consent(state: &mut AppState, account_id: &str, error: &str) {
+    if error.contains(connectors::oauth::NEEDS_CALENDAR_CONSENT) {
+        state.cal.needs_consent = Some(account_id.to_string());
+    }
+}
+
+// ---------- Borrar ----------
+
+pub fn ask_delete(event: &CalendarEvent) {
+    mutate(|state| state.cal.confirm_delete = Some(event.clone()));
+}
+
+/// Cierra la pregunta. `None`: no borrar.
+pub fn close_delete(scope: Option<EventScope>) {
+    let Some(event) = mutate(|state| state.cal.confirm_delete.take()) else { return };
+    let Some(scope) = scope else { return };
+    if event.account_id.is_empty() {
+        mutate(|state| {
+            state.local_events.retain(|found| found.key() != event.key());
+            state.selected_event = None;
+        });
+        return;
+    }
+    let Some(account) = account_of(&event) else { return };
+    if !start_work() {
+        return;
+    }
+    spawn("delete-event", move || {
+        let result = connectors::delete_event(&account, &event, scope);
+        let deleted = result.is_ok();
+        mutate(|state| {
+            state.cal.working = false;
+            match result {
+                Ok(()) => {
+                    state.calendar_events.retain(|found| found.key() != event.key());
+                    if state.selected_event.as_ref() == Some(&event.key()) {
+                        state.selected_event = None;
+                    }
+                }
+                Err(error) => {
+                    note_consent(state, &account.id, &error);
+                    state.cal.event_notice = Some(Notice::new(Severity::Error, error));
+                }
+            }
+        });
+        if deleted {
+            refresh_calendar();
+        }
+    });
+}
+
+/// Una operacion cada vez: un segundo clic no manda otro aviso a los invitados.
+fn start_work() -> bool {
+    mutate(|state| {
+        state.cal.event_notice = None;
+        !std::mem::replace(&mut state.cal.working, true)
+    })
+}
+
+// ---------- Contestar ----------
+
+pub fn respond(event: &CalendarEvent, response: EventResponse) {
+    let Some(account) = account_of(event) else { return };
+    if !start_work() {
+        return;
+    }
+    let event = event.clone();
+    spawn("answer-event", move || {
+        let result = connectors::respond_event(&account, &event, response);
+        let answered = result.is_ok();
+        mutate(|state| {
+            state.cal.working = false;
+            state.cal.event_notice = Some(match result {
+                Ok(None) => Notice::new(Severity::Success, format!("Has {} la invitación.", response.done())),
+                Ok(Some(warning)) => Notice::new(Severity::Warning, warning),
+                Err(error) => {
+                    note_consent(state, &account.id, &error);
+                    Notice::new(Severity::Error, error)
+                }
+            });
+            if answered && let Some(found) = state.calendar_events.iter_mut().find(|found| found.key() == event.key()) {
+                found.my_response = response.id().to_string();
+            }
+        });
+        if answered {
+            refresh_calendar();
+        }
+    });
+}
+
+/// Contesta la invitacion de un correo abierto.
+pub fn answer_mail(account_id: &str, message_id: &str, response: EventResponse) {
+    let key = body_key(account_id, message_id);
+    let job = read(|state| {
+        let account = state.settings.accounts.iter().find(|account| account.id == account_id)?.clone();
+        let message = state.find_message(account_id, message_id)?;
+        let Some(BodyState::Loaded(body)) = state.bodies.get(&key) else { return None };
+        let invitation = body.invitation.clone()?;
+        state.invitation_refusal(&account, message, &invitation).is_none().then_some((account, invitation))
+    });
+    let Some((account, invitation)) = job else { return };
+    if !start_work() {
+        return;
+    }
+    let message_id = message_id.to_string();
+    spawn("answer-invitation", move || {
+        let result = connectors::answer_invitation(&account, &invitation, response);
+        let answered = result.is_ok();
+        let body = mutate(|state| {
+            state.cal.working = false;
+            if let Err(error) = &result {
+                note_consent(state, &account.id, error);
+            }
+            let Some(BodyState::Loaded(body)) = state.bodies.get_mut(&key).filter(|_| answered) else { return None };
+            Arc::make_mut(body).invitation.as_mut()?.response = response.id().to_string();
+            Some(body.clone())
+        });
+        // Para que siga contestada al volver a abrir el correo.
+        if let Some(body) = body
+            && let Err(error) = storage::mail_db::save_body(&account.id, &message_id, &body)
+        {
+            storage::log_fault("mail-cache-body", &error);
+        }
+        match result {
+            Ok(None) => set_notice(Severity::Success, format!("«{}»: has {}.", invitation.title, response.done())),
+            Ok(Some(warning)) => set_notice(Severity::Warning, warning),
+            Err(error) => set_notice(Severity::Error, error),
+        }
+        // Si el calendario no se ha abierto aun, ya se cargara al entrar.
+        if answered && read(|state| state.calendar_range.is_some()) {
+            refresh_calendar();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meeting() -> CalendarEvent {
+        let at = |text: &str| epoch(NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").expect("hora"));
+        CalendarEvent {
+            title: "Reunión".into(),
+            location: "Sala 1\r\nPlanta 2".into(),
+            start_epoch: Some(at("2026-12-14 09:00")),
+            end_epoch: Some(at("2026-12-14 10:30")),
+            ..CalendarEvent::default()
+        }
+    }
+
+    #[test]
+    fn dates_and_times_are_read_as_people_write_them() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 4);
+        assert_eq!([parse_day("4/12/2026"), parse_day(" 04-12-26 "), parse_day("4.12.2026")], [day; 3]);
+        assert_eq!(parse_day("4/12").map(|day| day.year()), Some(Local::now().year()));
+        assert_eq!([parse_day("31/2/2026"), parse_day("hoy"), parse_day("")], [None; 3]);
+        assert_eq!([parse_time("9"), parse_time("9:00"), parse_time("09.00")], [NaiveTime::from_hms_opt(9, 0, 0); 3]);
+        assert_eq!([parse_time("25:00"), parse_time("9:75"), parse_time("")], [None; 3]);
+    }
+
+    #[test]
+    fn only_what_changes_is_sent() {
+        let mut editor = EventEditor::new(&meeting());
+        assert_eq!(editor.location, "Sala 1, Planta 2");
+        assert!(editor.change().expect("igual").is_empty());
+        editor.title = "Comité".into();
+        let change = editor.change().expect("titulo");
+        assert_eq!((change.title.as_deref(), change.location, change.times), (Some("Comité"), None, None));
+        editor.title = " ".into();
+        assert!(editor.change().is_err());
+    }
+
+    #[test]
+    fn the_end_follows_the_start() {
+        let mut editor = EventEditor::new(&meeting());
+        editor.shift_days(20);
+        assert_eq!((editor.start_day.as_str(), editor.end_day.as_str()), ("03/01/2027", "03/01/2027"));
+        // Pasar por un texto a medias no pierde la duracion.
+        for text in ["", "1", "1x", "16:00"] {
+            editor.start_time = text.into();
+            editor.follow_start();
+        }
+        assert_eq!(editor.end_time, "17:30");
+        editor.end_time = "15:00".into();
+        assert!(editor.change().is_err());
+    }
+
+    #[test]
+    fn whole_days_show_their_last_day() {
+        let mut event = meeting();
+        event.all_day = true;
+        event.start_epoch = Some(planner::local_midnight(NaiveDate::from_ymd_opt(2026, 12, 14).expect("dia")));
+        event.end_epoch = Some(planner::local_midnight(NaiveDate::from_ymd_opt(2026, 12, 16).expect("dia")));
+        let mut editor = EventEditor::new(&event);
+        assert_eq!((editor.start_day.as_str(), editor.end_day.as_str()), ("14/12/2026", "15/12/2026"));
+        assert!(editor.change().expect("igual").is_empty());
+        editor.all_day = false;
+        let times = editor.change().expect("con hora").times.expect("cambia");
+        assert_eq!((times.start.hour(), times.end.hour(), times.all_day), (9, 10, false));
+        apply_change(&mut event, &EventChange { times: Some(times), ..EventChange::default() });
+        assert!(!event.all_day && event.time.contains("9:00"));
+    }
+
+    #[test]
+    fn dangerous_or_pointless_answers_are_refused() {
+        let account = MailAccount { id: "a".into(), email: "ana@example.com".into(), ..MailAccount::default() };
+        let mut state = AppState::default();
+        let mail = state.mail.entry("a".into()).or_default();
+        mail.folders = vec![crate::model::MailFolder { id: "spam".into(), role: FolderRole::Junk, ..Default::default() }];
+        let inbox = MailMessage { id: "m".into(), folder_id: "in".into(), ..Default::default() };
+        let junk = MailMessage { folder_id: "spam".into(), ..inbox.clone() };
+        let invitation = Invitation { organizer_email: "eva@example.com".into(), ..Default::default() };
+        assert_eq!(state.invitation_refusal(&account, &inbox, &invitation), None);
+        assert!(state.invitation_refusal(&account, &junk, &invitation).is_some());
+        assert!(state.invitation_refusal(&account, &inbox, &Invitation { cancelled: true, ..invitation.clone() }).is_some());
+        assert!(state.invitation_refusal(&account, &inbox, &Invitation { organizer_email: "ANA@example.com".into(), ..invitation }).is_some());
+    }
+}

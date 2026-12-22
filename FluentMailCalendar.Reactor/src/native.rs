@@ -321,6 +321,8 @@ pub enum OnParent {
     Drag(u32),
     /// Cinta que se desplaza a lo ancho con la rueda del raton.
     WheelScroll,
+    /// Divisor: el cursor pasa a las dos flechas horizontales.
+    ResizeCursor,
 }
 
 /// Lo que se arrastra.
@@ -372,6 +374,12 @@ pub fn apply_swipe_modes() -> bool {
                     eprintln!("ARRASTRE {} {ready:?}", class_name(&row));
                 }
             }
+            OnParent::ResizeCursor => {
+                let result = set_resize_cursor(&row);
+                if report {
+                    eprintln!("CURSOR {result:?}");
+                }
+            }
             OnParent::WheelScroll => {
                 use windows_core::Interface;
                 let scroll = std::iter::successors(parent(&row), parent)
@@ -405,6 +413,26 @@ pub fn apply_swipe_modes() -> bool {
     let again = !waiting.is_empty();
     PENDING_PARENT.with(|pending| pending.borrow_mut().extend(waiting));
     again
+}
+
+fn set_resize_cursor(element: &IInspectable) -> windows_core::Result<()> {
+    use crate::menu_bindings as xaml;
+    let cursor = xaml::InputSystemCursor::Create(xaml::InputSystemCursorShape::SizeWestEast)?;
+    element.cast::<xaml::IUIElementProtected>()?.SetProtectedCursor(&cursor)
+}
+
+/// Cambia el ancho de una columna de la rejilla con varias columnas mas cercana por encima de `inside`.
+pub fn set_column_width(inside: &IInspectable, column: u32, width: f64) -> windows_core::Result<()> {
+    use crate::menu_bindings as xaml;
+    let columns = std::iter::successors(parent(inside), parent)
+        .take(8)
+        .filter_map(|ancestor| ancestor.cast::<xaml::IGrid>().ok()?.ColumnDefinitions().ok())
+        .find(|columns| columns.Size().is_ok_and(|size| size > column))
+        .ok_or_else(windows_core::Error::empty)?;
+    columns
+        .GetAt(column)?
+        .cast::<xaml::IColumnDefinition>()?
+        .SetWidth(xaml::GridLength { value: width, grid_unit_type: xaml::GridUnitType::Pixel })
 }
 
 /// La rueda del raton mueve la cinta a lo ancho cuando no cabe: si no, los botones del final

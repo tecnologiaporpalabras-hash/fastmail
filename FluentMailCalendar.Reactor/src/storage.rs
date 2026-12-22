@@ -705,8 +705,15 @@ mod tests {
             smtp_host: "smtp.ejemplo.invalid".to_string(),
             ..MailAccount::default()
         };
+        // Con `PULSE_DEMO_CALDAV`, la primera cuenta usa ese servidor CalDAV de pruebas.
+        let mut first = account("demo", "Personal", "yo@ejemplo.invalid");
+        if let Ok(server) = std::env::var("PULSE_DEMO_CALDAV") {
+            first.calendar_source = crate::model::ServiceSource::CalDav;
+            first.caldav_url = server;
+            save_caldav_password("demo", "prueba").unwrap();
+        }
         let settings = UserSettings {
-            accounts: vec![account("demo", "Personal", "yo@ejemplo.invalid"), account("demo2", "Trabajo", "yo@empresa.invalid")],
+            accounts: vec![first, account("demo2", "Trabajo", "yo@empresa.invalid")],
             background_sync: false,
             notify_mail: false,
             notify_reminders: false,
@@ -780,6 +787,13 @@ mod tests {
                         html: Some(format!("<p>{text}</p><p><a href=\"https://malo.invalid/x\">https://ejemplo.invalid</a></p>")),
                         ..body
                     }
+                } else if index == 5 {
+                    let day = chrono::Local::now().date_naive() + chrono::Duration::days(1);
+                    let source = format!(
+                        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:comida-ficticia\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:{0}T130000Z\r\nDTEND:{0}T143000Z\r\nSUMMARY:Comida de equipo\r\nLOCATION:Bar de Muestra\r\nORGANIZER;CN=Marta Gil:mailto:marta@ejemplo.invalid\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:yo@ejemplo.invalid\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                        day.format("%Y%m%d")
+                    );
+                    MessageBody { invitation: crate::connectors::ical::edit::invitation(&source), invitation_checked: true, ..body }
                 } else {
                     body
                 };

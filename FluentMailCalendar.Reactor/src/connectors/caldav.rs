@@ -11,7 +11,9 @@ use url::{Host, Url};
 
 use super::graph::https_agent;
 use super::{events, ical, oauth};
-use crate::model::{CalendarEvent, CalendarInfo, MailAccount, NewEvent, TaskItem, TaskList};
+use crate::model::{
+    CalendarEvent, CalendarInfo, EventChange, EventResponse, EventScope, Invitation, MailAccount, NewEvent, TaskItem, TaskList,
+};
 use crate::presets;
 
 const MAX_REDIRECTS: usize = 6;
@@ -27,6 +29,10 @@ fn query(component: &str, range: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="{component}">{range}</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#
     )
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 // ---------- Respuestas ----------
@@ -163,6 +169,8 @@ struct Response {
     status: u16,
     url: Url,
     etag: String,
+    /// Lo que el servidor sabe hacer (cabecera `DAV`).
+    dav: String,
     text: String,
 }
 
@@ -214,7 +222,7 @@ impl Client {
             let mut response = sent?;
             let status = response.status().as_u16();
             let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
-            let (location, etag, challenge) = (header("location"), header("etag"), header("www-authenticate"));
+            let (location, etag, dav, challenge) = (header("location"), header("etag"), header("dav"), header("www-authenticate"));
             if matches!(status, 301 | 302 | 303 | 307 | 308) && !location.is_empty() {
                 url = url.join(&location).map_err(|_| "El servidor CalDAV redirige a una dirección que no es válida.".to_string())?;
                 continue;
@@ -232,7 +240,7 @@ impl Client {
                 .limit(MAX_RESPONSE)
                 .read_to_string()
                 .map_err(|error| error.to_string())?;
-            return Ok(Response { status, url, etag, text });
+            return Ok(Response { status, url, etag, dav, text });
         }
         Err("El servidor CalDAV redirige una y otra vez.".to_string())
     }
@@ -331,14 +339,12 @@ impl Client {
         &self,
         collections: &[Collection],
         account_id: &str,
+        me: &[String],
         first: NaiveDate,
         end: NaiveDate,
     ) -> Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String> {
         let with_events: Vec<&Collection> = collections.iter().filter(|item| item.events).collect();
-        let default = with_events
-            .iter()
-            .position(|item| item.can_write && ["/default/", "/personal/", "/calendar/", "/home/", "/events/"].iter().any(|tail| item.url.path().ends_with(tail)))
-            .or_else(|| with_events.iter().position(|item| item.can_write));
+        let default = default_collection(&with_events);
         let moment = |day: NaiveDate| {
             DateTime::from_timestamp(crate::planner::local_midnight(day), 0).unwrap_or_default().format("%Y%m%dT%H%M%SZ").to_string()
         };
@@ -358,10 +364,95 @@ impl Client {
             for entry in entries.iter().filter(|entry| !entry.data.is_empty()) {
                 found.extend(ical::events_between(&entry.data, &entry.href, &info, first, end));
             }
+            for event in found.iter_mut().filter(|event| event.calendar_id == info.id) {
+                set_rights(event, info.can_edit, me);
+            }
             calendars.push(info);
         }
         calendars.sort_by_key(|calendar| !calendar.is_default);
         Ok((calendars, found))
+    }
+
+    /// Lee un evento, lo cambia y lo guarda; con `None`, lo borra. Si otro programa lo toca entre la
+    /// lectura y la escritura, se vuelve a leer una vez.
+    fn rewrite(&self, url: &Url, change: impl Fn(&str) -> Result<Option<String>, String>) -> Result<(), String> {
+        for _ in 0..2 {
+            let current = self.request("GET", url, &[("Accept", "text/calendar")], "")?;
+            if !(200..300).contains(&current.status) {
+                return Err(failure(current.status));
+            }
+            let body = change(&current.text)?;
+            let mut headers = Vec::new();
+            // Una etiqueta debil no sirve para comparar.
+            if !current.etag.is_empty() && !current.etag.starts_with("W/") {
+                headers.push(("If-Match", current.etag.as_str()));
+            }
+            let status = match &body {
+                Some(body) => {
+                    headers.push(("Content-Type", "text/calendar; charset=utf-8"));
+                    self.request("PUT", url, &headers, body)?.status
+                }
+                None => self.request("DELETE", url, &headers, "")?.status,
+            };
+            match status {
+                200..=299 => return Ok(()),
+                404 | 410 if body.is_none() => return Ok(()),
+                412 => {}
+                status => return Err(failure(status)),
+            }
+        }
+        Err("El evento está cambiando en el servidor. Vuelve a intentarlo.".to_string())
+    }
+
+    /// El servidor avisa el mismo a los demas cuando cambia un evento con invitados (RFC 6638).
+    fn sends_invitations(&self, collection: &Url) -> bool {
+        self.request("OPTIONS", collection, &[], "")
+            .is_ok_and(|answer| answer.dav.split(',').any(|item| item.trim().eq_ignore_ascii_case("calendar-auto-schedule")))
+    }
+
+    /// Contesta en el evento guardado. Devuelve su texto si hay que avisar por correo.
+    fn respond(&self, collection: &Url, url: &Url, me: &[String], response: EventResponse, now: DateTime<Utc>) -> Result<Option<String>, String> {
+        let kept = std::cell::RefCell::new(String::new());
+        self.rewrite(url, |text| {
+            let body = ical::edit::respond(text, me, response, now)?;
+            kept.replace(body.clone());
+            Ok(Some(body))
+        })?;
+        Ok((!self.sends_invitations(collection)).then(|| kept.into_inner()))
+    }
+
+    /// Contesta una invitacion recibida por correo: en el evento que ya este en un calendario o
+    /// guardandolo en el primero que admita eventos. Devuelve si el servidor avisa a quien organiza.
+    fn answer_invitation(
+        &self,
+        collections: &[Collection],
+        invitation: &Invitation,
+        me: &[String],
+        response: EventResponse,
+        now: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        let writable: Vec<&Collection> = collections.iter().filter(|item| item.events && item.can_write).collect();
+        let filter = format!(
+            r#"<c:prop-filter name="UID"><c:text-match collation="i;octet">{}</c:text-match></c:prop-filter>"#,
+            escape_xml(&invitation.uid)
+        );
+        for collection in &writable {
+            let (entries, base) = self.multistatus("REPORT", &collection.url, "1", &query("VEVENT", &filter))?;
+            // `text-match` encuentra tambien los que solo lo contienen.
+            let Some(entry) = entries.iter().find(|entry| ical::edit::uid_of(&entry.data).as_ref() == Some(&invitation.uid)) else {
+                continue;
+            };
+            let url = base.join(&entry.href).map_err(|error| error.to_string())?;
+            return Ok(self.respond(&collection.url, &url, me, response, now)?.is_none());
+        }
+        // Lo rechazado no hace falta guardarlo.
+        if response == EventResponse::Decline {
+            return Ok(false);
+        }
+        let collection = default_collection(&writable).map(|index| writable[index]).ok_or("Esta cuenta no tiene ningún calendario en el que escribir.")?;
+        let body = ical::edit::without_method(&ical::edit::respond(&invitation.source, me, response, now)?);
+        self.create(collection.url.as_str(), &new_uid()?, &body)?;
+        Ok(self.sends_invitations(&collection.url))
     }
 
     /// Crea un objeto nuevo en una coleccion. `If-None-Match` impide pisar otro por error.
@@ -428,6 +519,37 @@ impl Client {
             status => Err(failure(status)),
         }
     }
+}
+
+fn default_collection(collections: &[&Collection]) -> Option<usize> {
+    collections
+        .iter()
+        .position(|item| item.can_write && ["/default/", "/personal/", "/calendar/", "/home/", "/events/"].iter().any(|tail| item.url.path().ends_with(tail)))
+        .or_else(|| collections.iter().position(|item| item.can_write))
+}
+
+/// Direcciones con las que se puede haber invitado al usuario.
+fn addresses_of(account: &MailAccount) -> Vec<String> {
+    let mut found: Vec<String> = [account.from_address(), account.caldav_login()]
+        .into_iter()
+        .filter(|address| address.contains('@'))
+        .map(str::to_string)
+        .collect();
+    found.dedup();
+    found
+}
+
+/// Que se puede hacer con un evento: cambiar los propios y contestar a los de otros.
+fn set_rights(event: &mut CalendarEvent, can_write: bool, me: &[String]) {
+    let mine = |address: &str| me.iter().any(|item| item.eq_ignore_ascii_case(address));
+    let own = event.organizer_email.is_empty() || mine(&event.organizer_email) || event.attendees.is_empty();
+    let guest = event.attendees.iter().find(|person| mine(&person.email));
+    event.can_edit = can_write && own;
+    event.can_respond = can_write && !own && guest.is_some() && !event.cancelled;
+    event.my_response = guest
+        .filter(|_| !own)
+        .and_then(|person| EventResponse::from_id(&person.response))
+        .map_or(String::new(), |response| response.id().to_string());
 }
 
 fn explain_network(error: ureq::Error) -> String {
@@ -544,7 +666,7 @@ fn with_account_hint<T>(account: &MailAccount, result: Result<T, String>) -> Res
 
 pub fn calendar_range(account: &MailAccount, first: NaiveDate, end: NaiveDate) -> Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String> {
     let client = Client::for_account(account)?;
-    with_account_hint(account, collections_of(&client, account).and_then(|found| client.calendar_range(&found, &account.id, first, end)))
+    with_account_hint(account, collections_of(&client, account).and_then(|found| client.calendar_range(&found, &account.id, &addresses_of(account), first, end)))
 }
 
 fn new_uid() -> Result<String, String> {
@@ -555,6 +677,50 @@ pub fn create_event(account: &MailAccount, calendar_id: &str, event: &NewEvent) 
     let uid = new_uid()?;
     let body = ical::new_event(event, &uid, Utc::now(), events::local_zone());
     with_account_hint(account, Client::for_account(account)?.create(calendar_id, &uid, &body).map(drop))
+}
+
+/// Direccion del objeto del evento: su `href` es relativo al servidor de su calendario, que en iCloud
+/// no es el que escribe el usuario.
+fn event_url(client: &Client, event: &CalendarEvent) -> Result<(Url, Url), String> {
+    let collection = client.resource(&event.calendar_id)?;
+    let href = event.id.rsplit_once('#').map_or(event.id.as_str(), |(href, _)| href);
+    let url = collection.join(href).map_err(|_| "La dirección de este evento no es válida.".to_string())?;
+    Ok((collection, url))
+}
+
+pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<(), String> {
+    let client = Client::for_account(account)?;
+    let (_, url) = event_url(&client, event)?;
+    let start = event.start_epoch.unwrap_or_default();
+    let edit = |text: &str| ical::edit::change_event(text, start, scope, change, Utc::now(), events::local_zone()).map(Some);
+    with_account_hint(account, client.rewrite(&url, edit))
+}
+
+pub fn delete_event(account: &MailAccount, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
+    let client = Client::for_account(account)?;
+    let (_, url) = event_url(&client, event)?;
+    let start = event.start_epoch.unwrap_or_default();
+    with_account_hint(account, match scope {
+        EventScope::Series => client.delete(url.as_str()),
+        EventScope::One => client.rewrite(&url, |text| ical::edit::remove_occurrence(text, start, Utc::now())),
+    })
+}
+
+/// Devuelve el evento contestado si el servidor no avisa a quien organiza.
+pub fn respond_event(account: &MailAccount, event: &CalendarEvent, response: EventResponse) -> Result<Option<String>, String> {
+    let client = Client::for_account(account)?;
+    let (collection, url) = event_url(&client, event)?;
+    with_account_hint(account, client.respond(&collection, &url, &addresses_of(account), response, Utc::now()))
+}
+
+/// Devuelve si el servidor avisa a quien organiza.
+pub fn answer_invitation(account: &MailAccount, invitation: &Invitation, response: EventResponse) -> Result<bool, String> {
+    let client = Client::for_account(account)?;
+    with_account_hint(
+        account,
+        collections_of(&client, account)
+            .and_then(|found| client.answer_invitation(&found, invitation, &addresses_of(account), response, Utc::now())),
+    )
 }
 
 pub fn list_tasks(account: &MailAccount) -> Result<(Vec<TaskList>, Vec<TaskItem>), String> {
@@ -664,7 +830,7 @@ mod tests {
     fn calendars_and_events_are_found_from_the_server_address() {
         let (client, log) = server(answer);
         let found = client.collections(&client.discover().expect("descubierto")).expect("calendarios");
-        let (calendars, events) = client.calendar_range(&found, "cuenta", day("2026-07-01"), day("2026-08-01")).expect("eventos");
+        let (calendars, events) = client.calendar_range(&found, "cuenta", &[], day("2026-07-01"), day("2026-08-01")).expect("eventos");
         let names: Vec<(&str, bool, bool)> = calendars.iter().map(|item| (item.name.as_str(), item.can_edit, item.is_default)).collect();
         assert_eq!(names, [("Personal & casa", true, true), ("Festivos", false, false)]);
         assert_eq!(calendars[0].color, "#FF8800");
@@ -697,6 +863,87 @@ mod tests {
         assert!(log[log.len() - 4].headers.iter().any(|header| header.to_ascii_lowercase() == "if-none-match: *"));
         let changed = &log[log.len() - 2].body;
         assert!(changed.contains("X-MIO:1") && changed.contains("STATUS:COMPLETED"), "{changed}");
+    }
+
+    /// Servidor que guarda lo que se le manda, con su etiqueta, en un solo calendario.
+    fn storage(objects: &[(&str, &str)]) -> (Client, Arc<StdMutex<HashMap<String, String>>>, Vec<Collection>) {
+        let kept: Arc<StdMutex<HashMap<String, String>>> =
+            Arc::new(StdMutex::new(objects.iter().map(|(name, text)| (format!("/cal/{name}"), text.to_string())).collect()));
+        let shared = kept.clone();
+        let (client, _) = server(move |request| {
+            let mut kept = shared.lock().expect("objetos");
+            match request.method.as_str() {
+                "REPORT" => {
+                    let items: Vec<String> = kept
+                        .iter()
+                        .map(|(href, text)| response(href, &format!("<C:calendar-data>{}</C:calendar-data>", escape_xml(text))))
+                        .collect();
+                    multistatus(&items)
+                }
+                "GET" => kept.get(&request.path).map_or((404, String::new()), |text| (200, text.clone())),
+                "PUT" => {
+                    kept.insert(request.path.clone(), request.body.clone());
+                    (201, String::new())
+                }
+                "DELETE" => (if kept.remove(&request.path).is_some() { 204 } else { 404 }, String::new()),
+                _ => (200, String::new()),
+            }
+        });
+        let url = client.server.join("/cal/").expect("url");
+        let found = Collection { url, name: "Casa".into(), color: String::new(), events: true, tasks: false, can_write: true };
+        (client, kept, vec![found])
+    }
+
+    const MEETING: &str = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:cita\r\nDTSTART:20260706T070000Z\r\nDTEND:20260706T080000Z\r\nSUMMARY:Comité\r\nORGANIZER:mailto:eva@example.com\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:ana@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn events_are_changed_and_deleted_in_their_calendar() {
+        let series = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260706T070000Z\r\nDTEND:20260706T080000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nSUMMARY:Curso\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let (client, kept, found) = storage(&[("s 1.ics", series)]);
+        // El servidor guarda la direccion con el espacio codificado.
+        let text = kept.lock().expect("objetos").remove("/cal/s 1.ics").expect("serie");
+        kept.lock().expect("objetos").insert("/cal/s%201.ics".into(), text);
+        let events = || client.calendar_range(&found, "a", &[], day("2026-07-01"), day("2026-08-01")).expect("eventos").1;
+        let second = events().into_iter().find(|event| event.id.ends_with(&(1_783_321_200 + 86_400).to_string())).expect("la segunda");
+        assert!(second.can_edit && !second.can_respond && second.recurring);
+        let (_, url) = event_url(&client, &second).expect("direccion");
+        assert_eq!(url.path(), "/cal/s%201.ics");
+        let change = EventChange { title: Some("Examen".into()), ..EventChange::default() };
+        let start = second.start_epoch.expect("inicio");
+        client.rewrite(&url, |text| ical::edit::change_event(text, start, EventScope::One, &change, Utc::now(), chrono_tz::Tz::UTC).map(Some)).expect("cambio");
+        let mut titles: Vec<String> = events().into_iter().map(|event| event.title).collect();
+        titles.sort();
+        assert_eq!(titles, ["Curso", "Curso", "Examen"]);
+        client.rewrite(&url, |text| ical::edit::remove_occurrence(text, start, Utc::now())).expect("quitar una");
+        assert_eq!(events().len(), 2);
+        client.rewrite(&url, |_| Ok(None)).expect("borrar todo");
+        assert!(kept.lock().expect("objetos").is_empty());
+        assert!(client.rewrite(&url, |_| Ok(None)).is_err(), "ya no hay nada que leer");
+    }
+
+    #[test]
+    fn invitations_are_answered_where_they_are_or_saved() {
+        let invitation = ical::edit::invitation(MEETING).expect("invitacion");
+        let me = ["ana@example.com".to_string()];
+        let answer = |client: &Client, found: &[Collection], response| client.answer_invitation(found, &invitation, &me, response, Utc::now());
+
+        // Ya la habia puesto el servidor; otra con un identificador parecido no se toca.
+        let other = MEETING.replace("UID:cita", "UID:cita-2");
+        let (client, kept, found) = storage(&[("a.ics", &other), ("b.ics", MEETING)]);
+        assert_eq!(answer(&client, &found, EventResponse::Tentative), Ok(false), "sin calendar-auto-schedule hay que avisar por correo");
+        let texts = kept.lock().expect("objetos").clone();
+        assert!(texts["/cal/b.ics"].contains("PARTSTAT=TENTATIVE") && texts["/cal/a.ics"] == other);
+        let events = client.calendar_range(&found, "a", &me, day("2026-07-01"), day("2026-08-01")).expect("eventos").1;
+        let event = events.iter().find(|event| event.id.starts_with("/cal/b.ics")).expect("contestada");
+        assert_eq!((event.can_edit, event.can_respond, event.my_response.as_str()), (false, true, "tentativelyAccepted"));
+
+        // No estaba: se guarda al aceptarla, sin `METHOD`, y no al rechazarla.
+        let (client, kept, found) = storage(&[]);
+        assert_eq!(answer(&client, &found, EventResponse::Decline), Ok(false));
+        assert!(kept.lock().expect("objetos").is_empty());
+        assert_eq!(answer(&client, &found, EventResponse::Accept), Ok(false));
+        let saved = kept.lock().expect("objetos").values().next().cloned().expect("guardada");
+        assert!(saved.contains("PARTSTAT=ACCEPTED") && !saved.contains("METHOD"), "{saved}");
     }
 
     #[test]
@@ -768,7 +1015,7 @@ mod tests {
         let variable = |name: &str| std::env::var(name).expect(name);
         let client = Client::new(server_url(&variable("PULSE_CALDAV_URL")).expect("url"), &variable("PULSE_CALDAV_USER"), &variable("PULSE_CALDAV_PASSWORD"));
         let found = client.collections(&client.discover().expect("descubrir")).expect("colecciones");
-        let range = || client.calendar_range(&found, "a", day("2026-10-01"), day("2026-12-01")).expect("eventos");
+        let range = || client.calendar_range(&found, "a", &[], day("2026-10-01"), day("2026-12-01")).expect("eventos");
         let (calendars, before) = range();
         let event = NewEvent {
             title: "Prueba, con ñ; y 🎉".into(),

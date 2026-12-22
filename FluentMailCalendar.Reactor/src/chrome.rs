@@ -1138,7 +1138,11 @@ pub fn news_card() -> Element {
     card(vstack((text_block("Novedades").semibold(), text_block(NEWS_TEXT).foreground(ThemeRef::SecondaryText).wrap())).spacing(6.0)).into()
 }
 
-const NEWS_TEXT: &str = "0.2.49\n\
+const NEWS_TEXT: &str = "0.2.50\n\
+· Edita, mueve y borra eventos desde el calendario. En una serie puedes borrar solo una cita o todas.\n\
+· Contesta invitaciones con Aceptar, Quizá o Rechazar, desde el calendario o desde el propio correo.\n\
+· Cambia el ancho de las cuentas, la lista y el correo arrastrando el hueco que los separa. Se recuerda al volver a abrir; doble clic lo deja como estaba.\n\n\
+0.2.49\n\
 · Códigos de verificación: cuando llega un correo con un código, el aviso de Windows trae un botón para copiarlo sin abrir el correo. Se busca en tu equipo, sin IA, y no queda en el historial del portapapeles.\n\n\
 0.2.48\n\
 · Cada tema tiene su color: Factura en rojo, Pedido en naranja, Reunión en verde… y lo puedes cambiar, o quitar, en Configuración › Bandeja inteligente › Colores de las etiquetas. Se ve en la lista y en el correo abierto.\n\n\

@@ -8,6 +8,7 @@ pub mod ai;
 pub mod briefing;
 pub mod calendar;
 pub mod digest;
+pub mod event_edit;
 mod background;
 pub mod mail_search;
 pub mod moves;
@@ -71,7 +72,7 @@ pub struct Notice {
 }
 
 impl Notice {
-    fn new(severity: Severity, text: impl Into<String>) -> Self {
+    pub fn new(severity: Severity, text: impl Into<String>) -> Self {
         Self { severity, text: text.into() }
     }
 }
@@ -1097,6 +1098,10 @@ fn spawn(name: &str, job: impl FnOnce() + Send + 'static) {
                 state.form.testing = false;
                 state.form.awaiting_first_sync = false;
                 state.calendar_loading = false;
+                state.cal.working = false;
+                if let Some(editor) = &mut state.cal.editor {
+                    editor.saving = false;
+                }
                 state.briefing.loading = false;
                 state.ai.testing = false;
                 if name_for_log.starts_with("ai-") && name_for_log != "ai-test" {
@@ -2004,6 +2009,14 @@ pub fn toggle_folder_pane() {
     save_settings_after(|state| state.settings.hide_folder_pane = !state.settings.hide_folder_pane);
 }
 
+/// Ancho elegido para una tarjeta del correo. `None` vuelve al original.
+pub fn set_pane_width(pane: crate::layout::Pane, width: Option<f64>) {
+    save_settings_after(|state| match pane {
+        crate::layout::Pane::Folders => state.settings.folders_width = width,
+        crate::layout::Pane::List => state.settings.list_width = width,
+    });
+}
+
 /// Mueve a cualquier carpeta de la cuenta, como el boton Mover de Outlook.
 pub fn move_to_folder(ids: Vec<String>, folder_id: String) {
     let target = read(|state| state.selected_mail()?.folders.iter().find(|folder| folder.id == folder_id).cloned());
@@ -2727,7 +2740,8 @@ fn show_cached_body(account_id: &str, message_id: &str) {
         return;
     }
     // Si no se puede ahora mismo, `ensure_body` lo hace en segundo plano.
-    if let Some(body) = storage::mail_db::load_body_now(account_id, message_id) {
+    let fresh = |body: &MessageBody| !body.may_hide_invitation() || read(|state| state.offline);
+    if let Some(body) = storage::mail_db::load_body_now(account_id, message_id).filter(fresh) {
         let check = mutate(|state| {
             state.make_room_for_body();
             state.bodies.insert(key, BodyState::Loaded(Arc::new(body)));
@@ -2777,6 +2791,11 @@ pub fn ensure_body(account_id: &str, message_id: &str) {
             storage::log_fault("mail-cache-body", &error);
             None
         });
+        // Uno guardado antes de entender las invitaciones se baja otra vez, si se puede.
+        let (cached, old) = match cached {
+            Some(body) if body.may_hide_invitation() => (None, Some(body)),
+            cached => (cached, None),
+        };
         let result = if let Some(body) = cached {
             Ok(body)
         } else if read(|state| state.offline) {
@@ -2801,6 +2820,7 @@ pub fn ensure_body(account_id: &str, message_id: &str) {
                 }
             })
         };
+        let result = result.or_else(|error| old.ok_or(error));
         let check = mutate(|state| {
             if state.find_message(&account.id, &message.id).is_none() {
                 state.bodies.remove(&key);

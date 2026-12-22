@@ -60,24 +60,101 @@ pub struct Columns {
     pub my_day: f64,
 }
 
+/// Tarjetas del correo cuyo ancho se elige; el lector ocupa lo que quede.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Folders,
+    List,
+}
+
+impl Pane {
+    /// Su columna en la rejilla del correo.
+    pub fn column(self) -> i32 {
+        match self {
+            Self::Folders => 1,
+            Self::List => 2,
+        }
+    }
+}
+
+impl Columns {
+    pub fn width_of(&self, pane: Pane) -> f64 {
+        match pane {
+            Pane::Folders => self.folders,
+            Pane::List => self.list.unwrap_or(0.0),
+        }
+    }
+}
+
+const FOLDERS: f64 = 248.0;
+/// Con poca ventana, las carpetas se abren por encima de la lista con este ancho.
+pub const FOLDERS_OVERLAY: f64 = 280.0;
+const FOLDERS_MIN: f64 = 180.0;
+const FOLDERS_MAX: f64 = 460.0;
+const LIST: f64 = 400.0;
+const LIST_MIN: f64 = 280.0;
+const MY_DAY: f64 = 300.0;
+const READER_MIN: f64 = 340.0;
+
+/// Lo que el usuario ha elegido sobre las tarjetas del correo.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Panes {
+    pub hide_folders: bool,
+    pub my_day: bool,
+    pub folders: Option<f64>,
+    pub list: Option<f64>,
+}
+
+impl Panes {
+    pub fn of(settings: &crate::model::UserSettings) -> Self {
+        Self {
+            hide_folders: settings.hide_folder_pane,
+            my_day: settings.show_my_day,
+            folders: settings.folders_width,
+            list: settings.list_width,
+        }
+    }
+}
+
 /// Con Mi dia abierto, el lector no baja de un ancho util.
 pub fn my_day_fits(width: f64, hide_folders: bool) -> bool {
-    let folders = if hide_folders { 0.0 } else { 248.0 };
-    size_for(width) == Size::Wide && width - RAIL - folders - 400.0 - 300.0 >= 340.0
+    let folders = if hide_folders { 0.0 } else { FOLDERS };
+    size_for(width) == Size::Wide && width - RAIL - folders - LIST - MY_DAY >= READER_MIN
 }
 
 /// `reading`: hay algo abierto en el lector (un correo, un archivo o la redaccion).
-pub fn columns(width: f64, hide_folders: bool, my_day: bool, reading: bool) -> Columns {
+///
+/// Los anchos elegidos ceden si la ventana se estrecha, sin olvidarse: al ensancharla, vuelven.
+pub fn columns(width: f64, panes: Panes, reading: bool) -> Columns {
     match size_for(width) {
         Size::Wide => {
-            let folders = if hide_folders { 0.0 } else { 248.0 };
-            let my_day = if my_day && my_day_fits(width, hide_folders) { 300.0 } else { 0.0 };
-            Columns { folders, list: Some(400.0), reader: None, my_day }
+            let my_day = if panes.my_day && my_day_fits(width, panes.hide_folders) { MY_DAY } else { 0.0 };
+            let room = width - RAIL - my_day - READER_MIN;
+            let folders = if panes.hide_folders {
+                0.0
+            } else {
+                panes.folders.unwrap_or(FOLDERS).clamp(FOLDERS_MIN, FOLDERS_MAX.min(room - LIST_MIN))
+            };
+            let list = panes.list.unwrap_or(LIST).clamp(LIST_MIN, room - folders);
+            Columns { folders, list: Some(list), reader: None, my_day }
         }
-        Size::Medium => Columns { folders: 0.0, list: Some(350.0), reader: None, my_day: 0.0 },
+        Size::Medium => {
+            let list = panes.list.unwrap_or(350.0).clamp(LIST_MIN, width - RAIL - READER_MIN);
+            Columns { folders: 0.0, list: Some(list), reader: None, my_day: 0.0 }
+        }
         Size::Narrow if reading => Columns { folders: 0.0, list: Some(0.0), reader: None, my_day: 0.0 },
         Size::Narrow => Columns { folders: 0.0, list: None, reader: Some(0.0), my_day: 0.0 },
     }
+}
+
+/// Ancho que puede tomar una tarjeta al arrastrar su divisor, sin tocar la otra ni ahogar el lector.
+pub fn resized(width: f64, columns: Columns, pane: Pane, wanted: f64) -> f64 {
+    let room = width - RAIL - columns.my_day - READER_MIN;
+    let (min, max) = match pane {
+        Pane::Folders => (FOLDERS_MIN, FOLDERS_MAX.min(room - columns.width_of(Pane::List))),
+        Pane::List => (LIST_MIN, room - columns.folders),
+    };
+    wanted.round().min(max).max(min)
 }
 
 /// Ancho de una columna lateral fija de Contactos y Tareas: con poco sitio cede parte al detalle.
@@ -85,18 +162,25 @@ pub fn side_column(width: f64) -> f64 {
     if size() == Size::Narrow { width * 0.62 } else { width }
 }
 
+/// Ancho del panel de carpetas, en su columna o por encima de la lista.
+pub fn folders_width(panes: Panes) -> f64 {
+    match columns(width(), panes, true).folders {
+        0.0 => FOLDERS_OVERLAY,
+        shown => shown,
+    }
+}
+
 /// Ancho de la lista de correos, para saber cuanto texto cabe en cada fila.
-pub fn list_width() -> f64 {
+pub fn list_width(panes: Panes) -> f64 {
     match size() {
-        Size::Wide => 400.0,
-        Size::Medium => 350.0,
         Size::Narrow => width() - RAIL - 16.0,
+        _ => columns(width(), panes, true).width_of(Pane::List),
     }
 }
 
 /// Ancho del lector, para saber cuanto cabe en sus barras.
-pub fn reader_width(hide_folders: bool, my_day: bool) -> f64 {
-    let columns = columns(width(), hide_folders, my_day, true);
+pub fn reader_width(panes: Panes) -> f64 {
+    let columns = columns(width(), panes, true);
     width() - RAIL - columns.folders - columns.list.unwrap_or(0.0) - columns.my_day - 20.0
 }
 
@@ -207,13 +291,42 @@ mod tests {
     #[test]
     fn columns_always_leave_room_to_read() {
         for width in (480..2600).step_by(20).map(f64::from) {
-            for (hide, day, reading) in [(false, false, false), (false, true, true), (true, true, true), (true, false, false)] {
-                let columns = columns(width, hide, day, reading);
-                let fixed = RAIL + columns.folders + columns.list.unwrap_or(0.0) + columns.reader.unwrap_or(0.0) + columns.my_day;
-                assert!(width - fixed >= 340.0, "{width} {columns:?}");
-                assert!(columns.list.is_none() || columns.reader.is_none());
+            for (hide_folders, my_day, reading) in [(false, false, false), (false, true, true), (true, true, true), (true, false, false)] {
+                for chosen in [None, Some(0.0), Some(300.0), Some(5000.0)] {
+                    let panes = Panes { hide_folders, my_day, folders: chosen, list: chosen };
+                    let columns = columns(width, panes, reading);
+                    let fixed = RAIL + columns.folders + columns.list.unwrap_or(0.0) + columns.reader.unwrap_or(0.0) + columns.my_day;
+                    assert!(width - fixed >= 340.0, "{width} {columns:?}");
+                    assert!(columns.list.is_none() || columns.reader.is_none());
+                }
             }
         }
+    }
+
+    #[test]
+    fn dragged_width_is_the_one_shown_afterwards() {
+        for width in [900.0, 1180.0, 1360.0, 1920.0] {
+            for wanted in [-50.0, 200.0, 333.4, 450.0, 3000.0] {
+                let mut panes = Panes { my_day: true, ..Panes::default() };
+                let list = resized(width, columns(width, panes, true), Pane::List, wanted);
+                panes.list = Some(list);
+                assert_eq!(columns(width, panes, true).list, Some(list), "{width} {wanted}");
+                if size_for(width) == Size::Wide {
+                    let folders = resized(width, columns(width, panes, true), Pane::Folders, wanted);
+                    panes.folders = Some(folders);
+                    let after = columns(width, panes, true);
+                    assert_eq!((after.folders, after.list), (folders, Some(list)), "{width} {wanted}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chosen_widths_come_back_when_the_window_grows() {
+        let panes = Panes { folders: Some(400.0), list: Some(700.0), ..Panes::default() };
+        assert!(columns(1200.0, panes, true).list.unwrap() < 700.0);
+        let wide = columns(1920.0, panes, true);
+        assert_eq!((wide.folders, wide.list), (400.0, Some(700.0)));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use super::{Conversation, MessagePage, QueuedMoveError, ServerSearchPage, oauth, relocated_message};
 use crate::model::{
-    AttachmentInfo, CalendarEvent, CalendarInfo, ContactCard, Draft, EventAttendee, NewEvent, FolderRole, GraphCursor, MailAccount, MailFolder, MailMessage, TaskItem, TaskList,
+    AttachmentInfo, CalendarEvent, CalendarInfo, ContactCard, Draft, EventAttendee, EventChange, EventResponse, EventScope, Invitation, NewEvent, FolderRole, GraphCursor, MailAccount, MailFolder, MailMessage, TaskItem, TaskList,
     MessageBody, parse_recipients, recipient_address, recipient_name,
 };
 use crate::services::normalize_newlines;
@@ -310,6 +310,23 @@ pub fn calendar_range(
 
 pub fn create_event(account: &MailAccount, calendar_id: &str, event: &NewEvent) -> Result<(), String> {
     Client::for_account(account)?.create_event(calendar_id, event, &windows_time_zone())
+}
+
+/// Microsoft avisa por su cuenta a los invitados de un cambio, una anulacion o una respuesta.
+pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<(), String> {
+    Client::for_account(account)?.update_event(event, change, scope, &windows_time_zone())
+}
+
+pub fn delete_event(account: &MailAccount, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
+    Client::for_account(account)?.delete_event(event, scope)
+}
+
+pub fn respond_event(account: &MailAccount, event: &CalendarEvent, response: EventResponse) -> Result<(), String> {
+    Client::for_account(account)?.respond(&event_path(event, EventScope::Series), response)
+}
+
+pub fn answer_invitation(account: &MailAccount, event_id: &str, response: EventResponse) -> Result<(), String> {
+    Client::for_account(account)?.respond(&format!("/me/events/{}", encode(event_id)), response)
 }
 
 /// Zona horaria de Windows («Romance Standard Time»), que Graph acepta tal cual. Con ella, una
@@ -658,6 +675,9 @@ fn event_from_json(value: &Value, calendar: &CalendarInfo) -> CalendarEvent {
             kind: item["type"].as_str().unwrap_or("required").to_string(),
         })
         .collect();
+    let is_organizer = value["isOrganizer"].as_bool().unwrap_or(true);
+    let has_guests = value["attendees"].as_array().is_some_and(|list| !list.is_empty());
+    let cancelled = value["isCancelled"].as_bool().unwrap_or(false);
     let organizer = match (value["organizer"]["emailAddress"]["name"].as_str(), value["organizer"]["emailAddress"]["address"].as_str()) {
         (Some(name), _) if !name.trim().is_empty() => name.to_string(),
         (_, Some(address)) => address.to_string(),
@@ -685,12 +705,82 @@ fn event_from_json(value: &Value, calendar: &CalendarInfo) -> CalendarEvent {
         calendar_id: calendar.id.clone(),
         notes,
         organizer,
+        organizer_email: value["organizer"]["emailAddress"]["address"].as_str().unwrap_or_default().to_string(),
+        // Una copia de una cita sin invitados es del usuario aunque la creara otro programa.
+        can_edit: calendar.can_edit && (is_organizer || !has_guests),
+        can_respond: calendar.can_edit && !is_organizer && has_guests && !cancelled,
+        my_response: if is_organizer { String::new() } else { own_response(value) },
+        series_id: value["seriesMasterId"].as_str().unwrap_or_default().to_string(),
         attendees,
         online_url,
         web_link: value["webLink"].as_str().unwrap_or_default().to_string(),
         recurring: matches!(value["type"].as_str(), Some("occurrence" | "exception")) || value["seriesMasterId"].as_str().is_some_and(|id| !id.is_empty()),
-        cancelled: value["isCancelled"].as_bool().unwrap_or(false),
+        cancelled,
         show_as: value["showAs"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
+/// Lo contestado a una invitacion: vacio si aun no se ha contestado.
+fn own_response(value: &Value) -> String {
+    let response = value["responseStatus"]["response"].as_str().unwrap_or_default();
+    EventResponse::from_id(response).map_or(String::new(), |response| response.id().to_string())
+}
+
+/// La cita de un correo de invitacion. `None` en las respuestas de otros invitados.
+fn invitation_from_json(message: &Value) -> Option<Invitation> {
+    let cancelled = match message["meetingMessageType"].as_str()? {
+        "meetingRequest" => false,
+        "meetingCancelled" | "meetingCanceled" => true,
+        _ => return None,
+    };
+    let value = &message["event"];
+    let event = event_from_json(value, &CalendarInfo { can_edit: true, ..CalendarInfo::default() });
+    if event.id.is_empty() || value["isOrganizer"].as_bool() == Some(true) {
+        return None;
+    }
+    Some(Invitation {
+        uid: value["iCalUId"].as_str().unwrap_or_default().to_string(),
+        title: event.title,
+        start_epoch: event.start_epoch,
+        end_epoch: event.end_epoch,
+        all_day: event.all_day,
+        location: event.location,
+        organizer: event.organizer,
+        organizer_email: event.organizer_email,
+        recurring: event.recurring || value["type"].as_str() == Some("seriesMaster"),
+        cancelled: cancelled || event.cancelled,
+        response: event.my_response,
+        // Se contesta a la serie entera, que es a lo que invitan.
+        event_id: if event.series_id.is_empty() { event.id } else { event.series_id },
+        source: String::new(),
+    })
+}
+
+/// Cuerpo de `PATCH`: solo lo cambiado, para no pisar el resto ni repetir avisos.
+fn change_json(change: &EventChange, time_zone: &str) -> Value {
+    let mut body = json!({});
+    if let Some(title) = &change.title {
+        body["subject"] = json!(title.trim());
+    }
+    if let Some(location) = &change.location {
+        body["location"] = json!({"displayName": location.trim()});
+    }
+    if let Some(times) = &change.times {
+        let moment = |value: NaiveDateTime| json!({"dateTime": value.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": time_zone});
+        body["isAllDay"] = json!(times.all_day);
+        body["start"] = moment(times.start);
+        body["end"] = moment(times.end);
+    }
+    body
+}
+
+/// Direccion de un evento, o de su serie entera.
+fn event_path(event: &CalendarEvent, scope: EventScope) -> String {
+    let id = if scope == EventScope::Series && !event.series_id.is_empty() { &event.series_id } else { &event.id };
+    if event.calendar_id.is_empty() {
+        format!("/me/events/{}", encode(id))
+    } else {
+        format!("/me/calendars/{}/events/{}", encode(&event.calendar_id), encode(id))
     }
 }
 
@@ -1196,15 +1286,20 @@ impl Client {
                     .collect()
             })
             .unwrap_or_default();
+        // Microsoft marca asi los correos de reuniones. Un buzon compartido no da acceso al calendario.
+        let is_meeting = value["@odata.type"].as_str().is_some_and(|kind| kind.starts_with("#microsoft.graph.eventMessage"));
+        let invitation = if is_meeting && self.mailbox.is_none() { self.invitation(message) } else { None };
         let content = value["body"]["content"].as_str().unwrap_or_default();
         if !value["body"]["contentType"].as_str().unwrap_or_default().eq_ignore_ascii_case("html") {
-            return Ok(MessageBody { text: content.trim().to_string(), attachments, ..MessageBody::default() });
+            return Ok(MessageBody { text: content.trim().to_string(), attachments, invitation, invitation_checked: true, ..MessageBody::default() });
         }
         Ok(MessageBody {
             text: mail_parser::decoders::html::html_to_text(content).trim().to_string(),
             has_remote_images: crate::html::has_remote_images(content),
             html: Some(self.with_inline_images(message, content)),
             attachments,
+            invitation,
+            invitation_checked: true,
         })
     }
 
@@ -1407,7 +1502,7 @@ impl Client {
     /// `calendarView` expande las series recurrentes; `/me/events` no. `/me/calendarView` solo
     /// mira el calendario predeterminado, asi que se pide calendario a calendario.
     fn calendar_view(&self, calendar: &CalendarInfo, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<CalendarEvent>, String> {
-        const SELECT: &str = "id,subject,start,end,location,isAllDay,attendees,organizer,body,bodyPreview,onlineMeeting,onlineMeetingUrl,webLink,isCancelled,showAs,type,seriesMasterId";
+        const SELECT: &str = "id,subject,start,end,location,isAllDay,attendees,organizer,body,bodyPreview,onlineMeeting,onlineMeetingUrl,webLink,isCancelled,showAs,type,seriesMasterId,isOrganizer,responseStatus";
         const MAX_PAGES: usize = 12;
         let format = "%Y-%m-%dT%H:%M:%SZ";
         let base = if calendar.id.is_empty() { "/me".to_string() } else { format!("/me/calendars/{}", encode(&calendar.id)) };
@@ -1438,6 +1533,35 @@ impl Client {
     fn create_event(&self, calendar_id: &str, event: &NewEvent, time_zone: &str) -> Result<(), String> {
         let path = if calendar_id.is_empty() { "/me/events".to_string() } else { format!("/me/calendars/{}/events", encode(calendar_id)) };
         self.request("POST", &path, Some(new_event_json(event, time_zone))).map(drop)
+    }
+
+    fn update_event(&self, event: &CalendarEvent, change: &EventChange, scope: EventScope, time_zone: &str) -> Result<(), String> {
+        self.request("PATCH", &event_path(event, scope), Some(change_json(change, time_zone))).map(drop)
+    }
+
+    fn delete_event(&self, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
+        match self.request("DELETE", &event_path(event, scope), None) {
+            // Si ya no esta, es lo que se queria.
+            Err(error) if error.starts_with("ErrorItemNotFound") => Ok(()),
+            result => result.map(drop),
+        }
+    }
+
+    fn respond(&self, event_path: &str, response: EventResponse) -> Result<(), String> {
+        let action = match response {
+            EventResponse::Accept => "accept",
+            EventResponse::Tentative => "tentativelyAccept",
+            EventResponse::Decline => "decline",
+        };
+        self.request("POST", &format!("{event_path}/{action}"), Some(json!({"sendResponse": true}))).map(drop)
+    }
+
+    /// Un fallo aqui no impide leer el correo: solo se queda sin botones.
+    fn invitation(&self, message: &MailMessage) -> Option<Invitation> {
+        let path = format!("/me/messages/{}?$expand=microsoft.graph.eventMessage/event", encode(&message.remote_id));
+        self.request_with_headers("GET", &path, None, &[("Prefer", "outlook.timezone=\"UTC\"")])
+            .ok()
+            .and_then(|value| invitation_from_json(&value))
     }
 }
 
@@ -2256,6 +2380,88 @@ pub(crate) mod tests {
         let requests = log.lock().expect("log");
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].path, "/v1.0/me/calendars/c%201/events");
+    }
+
+    #[test]
+    fn events_are_changed_deleted_and_answered() {
+        let own = |extra: Value| {
+            let mut value = json!({"id": "e/1", "isOrganizer": false, "attendees": [{"emailAddress": {"address": "ana@x.com"}}], "responseStatus": {"response": "tentativelyAccepted"}, "seriesMasterId": "serie"});
+            value.as_object_mut().expect("objeto").extend(extra.as_object().expect("extra").clone());
+            event_from_json(&value, &CalendarInfo { id: "c".into(), can_edit: true, ..CalendarInfo::default() })
+        };
+        let guest = own(json!({}));
+        assert_eq!((guest.can_edit, guest.can_respond, guest.my_response.as_str()), (false, true, "tentativelyAccepted"));
+        assert_eq!(own(json!({"responseStatus": {"response": "notResponded"}})).my_response, "");
+        let mine = own(json!({"isOrganizer": true, "responseStatus": {"response": "organizer"}}));
+        assert_eq!((mine.can_edit, mine.can_respond, mine.my_response.as_str()), (true, false, ""));
+        assert!(own(json!({"attendees": []})).can_edit);
+        assert!(!own(json!({"isCancelled": true})).can_respond);
+
+        let (base, log) = fake_graph(|request| {
+            if request.method == "DELETE" {
+                (404, json!({"error": {"code": "ErrorItemNotFound", "message": "no"}}).to_string())
+            } else {
+                (202, String::new())
+            }
+        });
+        let client = Client::new(&base, "t");
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).expect("dia");
+        let at = |hour| day.and_hms_opt(hour, 0, 0).expect("hora");
+        let change = EventChange {
+            times: Some(crate::model::EventTimes { start: at(9), end: at(10), all_day: false }),
+            ..EventChange::default()
+        };
+        client.update_event(&mine, &change, EventScope::One, "Romance Standard Time").expect("cambio");
+        let title = EventChange { title: Some("Nuevo".into()), location: Some(String::new()), times: None };
+        client.update_event(&mine, &title, EventScope::Series, "UTC").expect("serie");
+        client.delete_event(&mine, EventScope::One).expect("lo ya borrado vale");
+        client.respond(&event_path(&guest, EventScope::Series), EventResponse::Decline).expect("respuesta");
+        let log = log.lock().expect("log");
+        let sent: Vec<(&str, &str)> = log.iter().map(|request| (request.method.as_str(), request.path.trim_start_matches("/v1.0"))).collect();
+        assert_eq!(
+            sent,
+            [
+                ("PATCH", "/me/calendars/c/events/e%2F1"),
+                ("PATCH", "/me/calendars/c/events/serie"),
+                ("DELETE", "/me/calendars/c/events/e%2F1"),
+                ("POST", "/me/calendars/c/events/serie/decline"),
+            ]
+        );
+        let body = |index: usize| serde_json::from_str::<Value>(&log[index].body).expect("json");
+        assert_eq!(
+            body(0),
+            json!({"isAllDay": false, "start": {"dateTime": "2026-12-15T09:00:00", "timeZone": "Romance Standard Time"},
+                "end": {"dateTime": "2026-12-15T10:00:00", "timeZone": "Romance Standard Time"}})
+        );
+        assert_eq!(body(1), json!({"subject": "Nuevo", "location": {"displayName": ""}}));
+        assert_eq!(body(3), json!({"sendResponse": true}));
+    }
+
+    #[test]
+    fn meeting_mail_brings_its_invitation() {
+        let (base, log) = fake_graph(|request| {
+            let body = if request.path.contains("eventMessage/event") {
+                json!({"meetingMessageType": "meetingRequest", "event": {
+                    "id": "e", "iCalUId": "u", "subject": "Comité", "type": "seriesMaster", "isOrganizer": false,
+                    "start": {"dateTime": "2026-06-01T10:00:00"}, "end": {"dateTime": "2026-06-01T11:00:00"},
+                    "organizer": {"emailAddress": {"name": "Eva", "address": "eva@x.com"}},
+                    "attendees": [{"emailAddress": {"address": "ana@x.com"}}], "responseStatus": {"response": "accepted"}}})
+            } else if request.path.contains("normal") {
+                json!({"body": {"contentType": "text", "content": "Hola"}})
+            } else {
+                json!({"@odata.type": "#microsoft.graph.eventMessageRequest", "body": {"contentType": "text", "content": "Ven"}})
+            };
+            (200, body.to_string())
+        });
+        let client = Client::new(&base, "t");
+        let message = |id: &str| MailMessage { remote_id: id.into(), ..MailMessage::default() };
+        let found = client.fetch_body(&message("cita")).expect("cuerpo").invitation.expect("invitacion");
+        assert_eq!((found.event_id.as_str(), found.organizer_email.as_str(), found.response.as_str()), ("e", "eva@x.com", "accepted"));
+        assert!(found.recurring && !found.cancelled);
+        let before = log.lock().expect("log").len();
+        assert_eq!(client.fetch_body(&message("normal")).expect("cuerpo").invitation, None);
+        assert_eq!(log.lock().expect("log").len(), before + 1, "un correo normal no pide nada mas");
+        assert_eq!(invitation_from_json(&json!({"meetingMessageType": "meetingAccepted", "event": {"id": "e"}})), None);
     }
 
     #[test]

@@ -8,6 +8,8 @@ use super::events::{self, clip_notes, in_zone, time_text, zone_named};
 use crate::model::{CalendarEvent, CalendarInfo, EventAttendee, NewEvent, TaskItem};
 use crate::planner::local_midnight;
 
+pub mod edit;
+
 /// Anidamiento maximo: un calendario real tiene tres niveles.
 const MAX_DEPTH: usize = 16;
 /// Tope de repeticiones de una serie en el rango pedido.
@@ -468,6 +470,7 @@ fn event_fields(event: &Component, info: &CalendarInfo) -> CalendarEvent {
         calendar_id: info.id.clone(),
         notes: clip_notes(&event.text("DESCRIPTION")),
         organizer: organizer.unwrap_or_default(),
+        organizer_email: event.get("ORGANIZER").map(|person| mail_address(&person.value)).unwrap_or_default(),
         attendees,
         online_url: ["X-GOOGLE-CONFERENCE", "X-MICROSOFT-SKYPETEAMSMEETINGURL", "CONFERENCE"]
             .into_iter()

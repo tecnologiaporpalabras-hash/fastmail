@@ -344,6 +344,7 @@ fn message_root(cx: &mut RenderCx, account_id: &str, message_id: &str, key: &str
         attachments,
         divider(),
         crate::scam_bar(&state, account_id, message),
+        crate::event_views::invitation_card(&state, account_id, message),
     ))
     .spacing(10.0)
     .padding(Thickness::uniform(16.0));
