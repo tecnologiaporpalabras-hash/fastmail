@@ -5,14 +5,17 @@
 
 use std::collections::BTreeMap;
 
+use super::rule_words::{self, Action};
 use super::{AppState, Notice, Severity, moves, mutate, read, save_settings_after, set_account_messages_read, set_notice, sync_with_new_settings};
-use crate::model::{FolderRole, MailFolder, MailMessage, MailRule, RuleAction, recipient_address};
+use crate::model::{FolderRole, MailFolder, MailMessage, MailRule, RuleAction, recipient_address, recipient_name};
 use crate::quick_add::fold;
 use crate::{services, storage};
 
 /// Lo que se esta escribiendo en el formulario de Configuración › Reglas.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RuleForm {
+    /// La regla con palabras del usuario.
+    pub words: String,
     pub account_id: String,
     pub from: String,
     pub subject: String,
@@ -21,6 +24,19 @@ pub struct RuleForm {
     pub folder: String,
     pub mark_read: bool,
 }
+
+/// Regla todavia sin activar, con el correo de las bandejas de entrada al que afectaria.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RulePreview {
+    pub rule: MailRule,
+    /// Cuenta y correo, los mas recientes primero.
+    pub hits: Vec<(String, MailMessage)>,
+    pub total: usize,
+    /// Cuentas que no tienen la carpeta de destino.
+    pub missing: Vec<String>,
+}
+
+pub const PREVIEW_ROWS: usize = 8;
 
 pub const ACTIONS: [&str; 5] = [
     "Mover a Correo no deseado",
@@ -43,25 +59,40 @@ fn action_from(index: usize, folder: &str) -> RuleAction {
 // ---------- Condiciones ----------
 
 fn senders(rule: &MailRule) -> Vec<String> {
-    rule.from.split([',', ';', ' ']).map(|item| item.trim().to_lowercase()).filter(|item| !item.is_empty()).collect()
+    let split = |item: &str| -> Vec<String> {
+        // Las direcciones pueden ir separadas por espacios; un nombre los lleva dentro.
+        if item.contains('@') { item.split_whitespace().map(str::to_lowercase).collect() } else { vec![fold(item.trim())] }
+    };
+    rule.from.split([',', ';']).flat_map(split).filter(|item| !item.is_empty()).collect()
 }
 
-/// Remitente (direccion exacta o `@dominio`, tambien sus subdominios) y asunto: se cumplen todos
-/// los que esten escritos. Una regla sin ninguno no se aplica a nada.
+/// `name` es una o varias palabras seguidas de `text`.
+fn has_words(text: &str, name: &str) -> bool {
+    let parts = |text: &str| text.split(|ch: char| !ch.is_alphanumeric()).filter(|part| !part.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let (text, name) = (parts(text), parts(name));
+    !name.is_empty() && text.windows(name.len()).any(|window| window == name)
+}
+
+/// Remitente (direccion exacta, `@dominio` con sus subdominios, o nombre) y asunto (uno de los textos
+/// separados por punto y coma): se cumplen los dos si estan escritos. Una regla sin ninguno no se aplica a nada.
 pub fn matches(rule: &MailRule, message: &MailMessage) -> bool {
     let from = senders(rule);
-    let subject = fold(rule.subject.trim());
-    if from.is_empty() && subject.is_empty() {
+    let subjects: Vec<String> = rule.subject.split(';').map(|text| fold(text.trim())).filter(|text| !text.is_empty()).collect();
+    if from.is_empty() && subjects.is_empty() {
         return false;
     }
     let sender = recipient_address(&message.sender).to_lowercase();
     let domain = sender.rsplit_once('@').map(|(_, domain)| domain).unwrap_or("");
+    let name = fold(recipient_name(&message.sender));
     let sender_ok = from.is_empty()
         || from.iter().any(|item| match item.strip_prefix('@') {
             Some(wanted) => domain == wanted || domain.ends_with(&format!(".{wanted}")),
-            None => sender == *item,
+            None if item.contains('@') => sender == *item,
+            // El nombre que se ve o el del dominio, sin contar su terminacion.
+            None => has_words(&name, item) || domain.rsplit_once('.').is_some_and(|(site, _)| has_words(site, &item.replace(' ', ""))),
         });
-    sender_ok && (subject.is_empty() || fold(&message.subject).contains(&subject))
+    let subject = fold(&message.subject);
+    sender_ok && (subjects.is_empty() || subjects.iter().any(|text| subject.contains(text)))
 }
 
 /// Carpeta de destino en esa cuenta. `Some(None)`: no se mueve.
@@ -85,7 +116,8 @@ pub fn describe(rule: &MailRule) -> String {
         when.push(format!("de {}", rule.from.trim()));
     }
     if !rule.subject.trim().is_empty() {
-        when.push(format!("con «{}» en el asunto", rule.subject.trim()));
+        let texts: Vec<String> = rule.subject.split(';').map(str::trim).filter(|text| !text.is_empty()).map(|text| format!("«{text}»")).collect();
+        when.push(format!("con {} en el asunto", texts.join(" o ")));
     }
     let action = match &rule.action {
         RuleAction::Junk => "a Correo no deseado".to_string(),
@@ -239,6 +271,9 @@ pub fn update_form(change: impl FnOnce(&mut RuleForm)) {
         change(&mut state.rule_form);
         if state.rule_form != before {
             state.rule_notice = None;
+            if (RuleForm { words: String::new(), ..state.rule_form.clone() }) != (RuleForm { words: String::new(), ..before }) {
+                state.rule_preview = None;
+            }
         }
     });
 }
@@ -248,13 +283,91 @@ pub fn rule_from_message(account_id: &str, message_id: &str) {
     let sender = read(|state| state.find_message(account_id, message_id).map(|message| recipient_address(&message.sender).to_lowercase()));
     let Some(sender) = sender else { return };
     mutate(|state| {
+        state.rule_preview = None;
         state.rule_form = RuleForm { account_id: account_id.to_string(), from: sender, action: 3, ..RuleForm::default() };
-        state.rule_notice = Some(Notice::new(Severity::Info, "Revisa la regla y pulsa Añadir regla."));
+        state.rule_notice = Some(Notice::new(Severity::Info, "Completa la regla y pulsa Vista previa."));
     });
     super::open_settings(super::SettingsSection::Rules);
 }
 
-pub fn add_from_form() {
+/// Rellena el formulario con la frase escrita y enseña a que correo afectaria.
+pub fn from_words() {
+    let (text, folders) = read(|state| {
+        let folders: Vec<String> = state.mail.values().flat_map(|mail| mail.folders.iter().map(|folder| folder.name.clone())).collect();
+        (state.rule_form.words.clone(), folders)
+    });
+    if text.trim().is_empty() {
+        return;
+    }
+    match rule_words::understand(&text, &folders) {
+        Err(error) => mutate(|state| {
+            state.rule_preview = None;
+            state.rule_notice = Some(Notice::new(Severity::Warning, error));
+        }),
+        Ok(found) => {
+            mutate(|state| {
+                state.rule_form = RuleForm {
+                    words: text,
+                    account_id: state.rule_form.account_id.clone(),
+                    from: found.from,
+                    subject: found.subject,
+                    action: match found.action {
+                        Action::Junk => 0,
+                        Action::Trash => 1,
+                        Action::Archive => 2,
+                        Action::Folder => 3,
+                        Action::Keep => 4,
+                    },
+                    folder: found.folder,
+                    mark_read: found.mark_read,
+                };
+            });
+            preview();
+        }
+    }
+}
+
+fn hits(state: &AppState, rule: &MailRule) -> RulePreview {
+    let mut hits = Vec::new();
+    let mut missing = Vec::new();
+    for account in state.settings.accounts.iter().filter(|account| rule.account_id.is_empty() || rule.account_id == account.id) {
+        let Some(mail) = state.mail.get(&account.id) else { continue };
+        if !mail.folders.is_empty() && destination(rule, &mail.folders).is_none() {
+            missing.push(account.label());
+        }
+        let Some(inbox) = services::folder_with_role(&mail.folders, FolderRole::Inbox) else { continue };
+        let found = mail.messages.iter().filter(|message| message.folder_id == inbox.id && message.pending_folder_id.is_none() && matches(rule, message));
+        hits.extend(found.map(|message| (account.id.clone(), message.clone())));
+    }
+    hits.sort_by_key(|(_, message)| std::cmp::Reverse(message.date_epoch));
+    let total = hits.len();
+    hits.truncate(PREVIEW_ROWS);
+    RulePreview { rule: rule.clone(), hits, total, missing }
+}
+
+pub fn cancel_preview() {
+    mutate(|state| state.rule_preview = None);
+}
+
+/// Activa la regla de la vista previa; `existing`: tambien con el correo que ya esta.
+pub fn activate(existing: bool) {
+    let Some(preview) = mutate(|state| state.rule_preview.take()) else { return };
+    let rule = MailRule { created: chrono::Utc::now().timestamp(), ..preview.rule };
+    let text = describe(&rule);
+    save_settings_after(|state| {
+        state.settings.rules.push(rule);
+        state.rule_form = RuleForm::default();
+        state.rule_notice = Some(Notice::new(Severity::Success, format!("Regla activada: {text}. Se aplica al correo que llegue.")));
+    });
+    if existing {
+        apply_now(read(|state| state.settings.rules.len()) - 1);
+        mutate(|state| {
+            state.rule_notice = Some(Notice::new(Severity::Success, format!("Regla activada y aplicada al correo que ya estaba: {text}.")));
+        });
+    }
+}
+
+pub fn preview() {
     let form = read(|state| state.rule_form.clone());
     if form.from.trim().is_empty() && form.subject.trim().is_empty() {
         mutate(|state| state.rule_notice = Some(Notice::new(Severity::Warning, "Escribe un remitente o un texto del asunto.")));
@@ -274,12 +387,9 @@ pub fn add_from_form() {
         enabled: true,
         created: chrono::Utc::now().timestamp(),
     };
-    let text = describe(&rule);
-    save_settings_after(|state| {
-        state.settings.rules.push(rule);
-        state.rule_form = RuleForm::default();
-        state.rule_notice = Some(Notice::new(Severity::Success, format!(
-            "Regla añadida: {text}. Se aplica al correo nuevo; usa Aplicar ahora para el que ya está.")));
+    mutate(|state| {
+        state.rule_notice = None;
+        state.rule_preview = Some(hits(state, &rule));
     });
 }
 
@@ -352,6 +462,15 @@ mod tests {
         let accent = MailRule { subject: "Licitación".into(), ..MailRule::default() };
         assert!(matches(&accent, &message("a@b.es", "nueva licitacion abierta")));
         assert!(!matches(&MailRule::default(), &message("a@b.es", "lo que sea")));
+
+        // Por nombre: el que se ve o el del dominio, con palabras enteras.
+        let named = MailRule { from: "Ana García, Endesa".into(), subject: "factura; recibo".into(), ..MailRule::default() };
+        assert!(matches(&named, &message("Ana Garcia López <a@b.es>", "Su recibo")));
+        assert!(matches(&named, &message("avisos@mail.endesa.com", "Factura")));
+        assert!(!matches(&named, &message("Mariana García <m@b.es>", "Factura")));
+        assert!(!matches(&named, &message("Ana García <a@b.es>", "Hola")));
+        let spaced = MailRule { from: "a@x.es b@x.es".into(), ..MailRule::default() };
+        assert!(matches(&spaced, &message("b@x.es", "")));
     }
 
     #[test]
@@ -385,6 +504,10 @@ mod tests {
         assert!(plan.moves.iter().any(|(folder, ids)| folder.id == "p" && ids == &vec!["prov".to_string()]));
         assert_eq!(plan.read, vec!["new".to_string()]);
         assert_eq!(plan.missing.len(), 1);
+
+        let rule = MailRule { from: "@spam.com".into(), action: RuleAction::Archive, ..MailRule::default() };
+        let preview = hits(&state, &rule);
+        assert_eq!((preview.total, preview.hits[0].1.id.as_str(), preview.missing.len()), (2, "new", 1));
 
         // Aplicar ahora la 1 tambien recoge lo que ya estaba.
         let now = super::plan(&state, "a", Some("1")).unwrap();

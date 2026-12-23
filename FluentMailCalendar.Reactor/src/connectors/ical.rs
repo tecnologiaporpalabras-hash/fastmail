@@ -9,6 +9,7 @@ use crate::model::{CalendarEvent, CalendarInfo, EventAttendee, NewEvent, TaskIte
 use crate::planner::local_midnight;
 
 pub mod edit;
+pub mod import;
 
 /// Anidamiento maximo: un calendario real tiene tres niveles.
 const MAX_DEPTH: usize = 16;
@@ -541,6 +542,9 @@ pub fn new_event(event: &NewEvent, uid: &str, now: DateTime<Utc>, zone: Tz) -> S
     if !event.location.trim().is_empty() {
         lines.push(format!("LOCATION:{}", escape(event.location.trim())));
     }
+    if !event.notes.trim().is_empty() {
+        lines.push(format!("DESCRIPTION:{}", escape(event.notes.trim())));
+    }
     if let Some(rule) = &event.recurrence {
         lines.push(format!("RRULE:{}", events::recurrence_rule(rule, event, zone)));
     }
@@ -873,6 +877,7 @@ mod tests {
             end: day("2026-10-19").and_hms_opt(10, 0, 0).expect("hora"),
             all_day: false,
             location: "Calle Larguísima de los Ejemplos Interminables, número 123, planta ñ".into(),
+            notes: String::new(),
             recurrence,
         }
     }

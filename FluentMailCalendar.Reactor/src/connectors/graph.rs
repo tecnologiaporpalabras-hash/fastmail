@@ -771,6 +771,17 @@ fn change_json(change: &EventChange, time_zone: &str) -> Value {
         body["start"] = moment(times.start);
         body["end"] = moment(times.end);
     }
+    if let Some(guests) = &change.guests {
+        // La lista entera: Microsoft invita a los nuevos y avisa a los que ya no estan.
+        body["attendees"] = guests
+            .iter()
+            .map(|guest| {
+                let name = if guest.name.trim().is_empty() { guest.email.trim() } else { guest.name.trim() };
+                let kind = if guest.kind.is_empty() { "required" } else { guest.kind.as_str() };
+                json!({"emailAddress": {"address": guest.email.trim(), "name": name}, "type": kind})
+            })
+            .collect();
+    }
     body
 }
 
@@ -796,6 +807,9 @@ fn new_event_json(event: &NewEvent, time_zone: &str) -> Value {
     });
     if !event.location.trim().is_empty() {
         body["location"] = json!({"displayName": event.location.trim()});
+    }
+    if !event.notes.trim().is_empty() {
+        body["body"] = json!({"contentType": "text", "content": event.notes.trim()});
     }
     if let Some(rule) = &event.recurrence {
         use crate::quick_add::Frequency;
@@ -2360,6 +2374,7 @@ pub(crate) mod tests {
             end: day.and_hms_opt(10, 0, 0).expect("hora"),
             all_day: false,
             location: "Sala 2".into(),
+            notes: String::new(),
             recurrence: Some(Recurrence {
                 frequency: Frequency::Weekly,
                 interval: 1,
@@ -2412,7 +2427,12 @@ pub(crate) mod tests {
             ..EventChange::default()
         };
         client.update_event(&mine, &change, EventScope::One, "Romance Standard Time").expect("cambio");
-        let title = EventChange { title: Some("Nuevo".into()), location: Some(String::new()), times: None };
+        let eva = EventAttendee { email: "eva@x.com".into(), kind: "optional".into(), ..EventAttendee::default() };
+        assert_eq!(
+            change_json(&EventChange { guests: Some(vec![eva]), ..EventChange::default() }, "UTC"),
+            json!({"attendees": [{"emailAddress": {"address": "eva@x.com", "name": "eva@x.com"}, "type": "optional"}]})
+        );
+        let title = EventChange { title: Some("Nuevo".into()), location: Some(String::new()), ..EventChange::default() };
         client.update_event(&mine, &title, EventScope::Series, "UTC").expect("serie");
         client.delete_event(&mine, EventScope::One).expect("lo ya borrado vale");
         client.respond(&event_path(&guest, EventScope::Series), EventResponse::Decline).expect("respuesta");

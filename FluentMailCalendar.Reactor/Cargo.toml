@@ -1,6 +1,6 @@
 [package]
 name = "fluent-mail-calendar-reactor"
-version = "0.2.51"
+version = "0.2.55"
 edition = "2024"
 publish = false
 
@@ -27,7 +27,7 @@ windows-core = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f
 windows-reference = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6" }
 windows-reactor = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6" }
 windows-webview = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", features = ["reactor"] }
-windows = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false, features = ["std", "UI_Notifications", "Data_Xml_Dom", "Foundation_Collections", "ApplicationModel_DataTransfer", "Graphics_Imaging", "Storage", "Storage_Streams"] }
+windows = { git = "https://github.com/microsoft/windows-rs", rev = "d09233f534aa11b696d75a608f1faff9b8fbb7f6", default-features = false, features = ["std", "UI_Notifications", "Data_Xml_Dom", "Foundation_Collections", "ApplicationModel", "ApplicationModel_Activation", "ApplicationModel_DataTransfer", "Graphics_Imaging", "Storage", "Storage_Streams"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Globalization", "Win32_Storage_Packaging_Appx", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_HiDpi"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 

@@ -688,12 +688,21 @@ fn event_url(client: &Client, event: &CalendarEvent) -> Result<(Url, Url), Strin
     Ok((collection, url))
 }
 
-pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<(), String> {
+/// Copia un evento de un archivo tal como venia.
+pub fn import_event(account: &MailAccount, calendar_id: &str, source: &str) -> Result<(), String> {
+    with_account_hint(account, Client::for_account(account)?.create(calendar_id, &new_uid()?, source).map(drop))
+}
+
+/// `Ok` lleva un aviso si hay invitados y el servidor no les escribe.
+pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<Option<String>, String> {
     let client = Client::for_account(account)?;
-    let (_, url) = event_url(&client, event)?;
+    let (collection, url) = event_url(&client, event)?;
     let start = event.start_epoch.unwrap_or_default();
-    let edit = |text: &str| ical::edit::change_event(text, start, scope, change, Utc::now(), events::local_zone()).map(Some);
-    with_account_hint(account, client.rewrite(&url, edit))
+    let edit = |text: &str| ical::edit::change_event(text, start, scope, change, account.from_address(), Utc::now(), events::local_zone()).map(Some);
+    with_account_hint(account, client.rewrite(&url, edit))?;
+    let guests = !event.attendees.is_empty() || change.guests.as_ref().is_some_and(|guests| !guests.is_empty());
+    Ok((guests && !client.sends_invitations(&collection))
+        .then(|| "Guardado, pero este calendario no avisa a los invitados: escríbeles tú.".to_string()))
 }
 
 pub fn delete_event(account: &MailAccount, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
@@ -910,7 +919,7 @@ mod tests {
         assert_eq!(url.path(), "/cal/s%201.ics");
         let change = EventChange { title: Some("Examen".into()), ..EventChange::default() };
         let start = second.start_epoch.expect("inicio");
-        client.rewrite(&url, |text| ical::edit::change_event(text, start, EventScope::One, &change, Utc::now(), chrono_tz::Tz::UTC).map(Some)).expect("cambio");
+        client.rewrite(&url, |text| ical::edit::change_event(text, start, EventScope::One, &change, "", Utc::now(), chrono_tz::Tz::UTC).map(Some)).expect("cambio");
         let mut titles: Vec<String> = events().into_iter().map(|event| event.title).collect();
         titles.sort();
         assert_eq!(titles, ["Curso", "Curso", "Examen"]);
@@ -1023,6 +1032,7 @@ mod tests {
             end: day("2026-10-19").and_hms_opt(10, 0, 0).expect("hora"),
             all_day: false,
             location: "Bilbao".into(),
+            notes: String::new(),
             recurrence: Some(Recurrence { frequency: Frequency::Weekly, interval: 1, weekdays: Vec::new(), until: Some(day("2026-11-09")) }),
         };
         let uid = new_uid().expect("uid");

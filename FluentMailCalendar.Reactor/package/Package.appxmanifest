@@ -7,8 +7,9 @@
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap rescap">
+  IgnorableNamespaces="uap desktop rescap">
 
   <Identity
     Name="{IdentityName}"
@@ -45,6 +46,27 @@
           Square310x310Logo="Assets\Square310x310Logo.png" />
         <uap:SplashScreen Image="Assets\SplashScreen.png" />
       </uap:VisualElements>
+      <Extensions>
+        <!-- Lo que llega lo lee src/activation.rs. -->
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="mailto">
+            <uap:DisplayName>Pulse Mail</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="eml">
+            <uap:DisplayName>Mensaje de correo</uap:DisplayName>
+            <uap:Logo>Assets\Square44x44Logo.png</uap:Logo>
+            <uap:SupportedFileTypes>
+              <uap:FileType ContentType="message/rfc822">.eml</uap:FileType>
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>
+        <!-- Desactivado hasta que el usuario lo pida en Configuración. Mismo TaskId que src/startup.rs. -->
+        <desktop:Extension Category="windows.startupTask" Executable="fluent-mail-calendar-reactor.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="PulseMailInicio" Enabled="false" DisplayName="Pulse Mail" />
+        </desktop:Extension>
+      </Extensions>
     </Application>
   </Applications>
 

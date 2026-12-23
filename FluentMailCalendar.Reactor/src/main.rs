@@ -1,8 +1,10 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod activation;
 mod ai_views;
 mod backdrop;
 mod briefing_view;
+mod calendar_drag;
 mod calendar_views;
 mod event_views;
 mod connectors;
@@ -34,7 +36,9 @@ mod smart_views;
 mod tag_colors;
 mod smart_db;
 mod storage;
+mod startup;
 mod store;
+mod tray;
 mod webhost;
 
 use chrono::{Datelike, Local};
@@ -65,13 +69,20 @@ fn main() -> Result<()> {
         return Ok(());
     }
     // Al pulsar un aviso, Windows abre la app otra vez: se trae al frente la que ya estaba.
-    if notify::hand_off_to_running_instance() {
+    let request = activation::requested();
+    if notify::hand_off_to_running_instance(request.as_deref()) {
         return Ok(());
     }
+    let hidden = startup::launched_at_login();
     perf::mark_process_start();
     recovery::install_panic_hook();
     webhost::configure_process();
     store::start();
+    // Al iniciar sesion no se abre la ventana, salvo que no fuera a quedar icono con el que abrirla.
+    store::set_hidden(hidden && store::read_state(|state| state.settings.keep_running));
+    if let Some(request) = &request {
+        activation::open(request);
+    }
 
     let app_builder = App::new();
     // WinUI no toma el icono del exe para la ventana. Si faltara el archivo, se abre sin el en lugar de fallar.
@@ -113,12 +124,18 @@ fn app(cx: &mut RenderCx) -> Element {
     store::install_notifier(set_version);
     let state = cx.use_memo(version, store::snapshot);
     webhost::sync(&state);
+    tray::sync(&state);
     notify::set_unread_badge(if state.settings.taskbar_badge { state.inbox_unread() } else { 0 });
 
     let dpi = f64::from(cx.use_dpi());
     layout::set_window(cx.use_inner_size().width, dpi / 96.0);
 
+    // Escondida no se dibuja la pantalla: asi se cierra el visor de correos, que es lo que mas memoria
+    // gasta. Con algo a medio escribir se deja como esta.
+    let writing = (state.compose.open && !state.compose.popped) || matches!(state.page, AppPage::Signatures | AppPage::Settings);
+    let asleep = state.hidden && !writing;
     let content: Element = match state.page {
+        _ if asleep => Element::Empty,
         AppPage::Mail => mail_view(&state),
         AppPage::Calendar => calendar_view(&state),
         AppPage::Contacts => contacts_view(&state),
@@ -131,7 +148,7 @@ fn app(cx: &mut RenderCx) -> Element {
     // anterior (desplazamientos, modo tactil de las filas, selecciones) y se cuelan en la nueva.
     // Tras un fallo de render, la pantalla se monta de nuevo: si no, los controles quedan
     // desalineados con lo que Reactor cree que hay y los clics no llegan (ver `recovery`).
-    let content: Element = grid((border(content).with_key(format!("{}:{}", state.page.tag(), recovery::generation())),)).into();
+    let content: Element = grid((border(content).with_key(format!("{}:{asleep}:{}", state.page.tag(), recovery::generation())),)).into();
 
     let mut navigation = NavigationView::new(
         [
@@ -4779,12 +4796,29 @@ fn rules_card(state: &AppState) -> Element {
     rows.push(text_block("Nueva regla").semibold().margin(Thickness { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }).into());
     rows.push(
         grid((
+            auto_suggest_box(form.words.clone())
+                .placeholder_text("Escríbela con tus palabras: «mueve las facturas de Endesa a la carpeta Luz»")
+                .items(Vec::<String>::new())
+                .on_text_changed(|value: String| store::rules::update_form(|form: &mut RuleForm| form.words = value))
+                .on_query_submitted(|_: String| store::rules::from_words()),
+            button("Entender").enabled(!form.words.trim().is_empty()).on_click(store::rules::from_words).grid_column(1),
+        ))
+        .columns([GridLength::Star(1.0), GridLength::Auto])
+        .column_spacing(8.0)
+        .with_key(format!("regla-palabras:{count}"))
+        .into(),
+    );
+    rows.push(
+        text_block("Se entiende en tu equipo, sin enviar nada. O rellénala tú:").font_size(12.0).foreground(ThemeRef::SecondaryText).wrap().into(),
+    );
+    rows.push(
+        grid((
             text_box(form.from.clone())
-                .header("De (direcciones o @dominio, separadas por comas)")
-                .placeholder_text("boletin@tienda.es, @proveedor.es")
+                .header("De (varios: sepáralos con comas)")
+                .placeholder_text("boletin@tienda.es, @proveedor.es, Endesa")
                 .on_text_changed(|value: String| store::rules::update_form(|form: &mut RuleForm| form.from = value)),
             text_box(form.subject.clone())
-                .header("El asunto contiene")
+                .header("El asunto contiene (varios: sepáralos con ;)")
                 .on_text_changed(|value: String| store::rules::update_form(|form: &mut RuleForm| form.subject = value))
                 .grid_column(1)
                 .margin(Thickness { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }),
@@ -4834,13 +4868,75 @@ fn rules_card(state: &AppState) -> Element {
             CheckBox::new(form.mark_read)
                 .content("Marcar como leído")
                 .on_checked(|checked: bool| store::rules::update_form(|form: &mut RuleForm| form.mark_read = checked)),
-            button("Añadir regla").icon(Symbol::Add).accent().on_click(store::rules::add_from_form),
+            button("Vista previa").icon(Symbol::View).automation_name("Vista previa").on_click(store::rules::preview),
         ))
         .spacing(12.0)
         .with_key(format!("regla-anadir:{count}"))
         .into(),
     );
+    rows.push(border(rule_preview(state)).into());
     card(vstack(rows).spacing(8.0)).into()
+}
+
+/// Lo que haria la regla, antes de activarla.
+fn rule_preview(state: &AppState) -> Element {
+    let Some(preview) = &state.rule_preview else { return Element::Empty };
+    let mut rows: Vec<Element> = vec![
+        text_block("Vista previa").semibold().into(),
+        text_block(store::rules::describe(&preview.rule)).wrap().into(),
+        text_block(match preview.total {
+            0 => "Ahora no hay ningún correo así en tus bandejas de entrada: se aplicará al que llegue.".to_string(),
+            1 => "Coincide 1 correo de tus bandejas de entrada:".to_string(),
+            total => format!("Coinciden {total} correos de tus bandejas de entrada:"),
+        })
+        .foreground(ThemeRef::SecondaryText)
+        .wrap()
+        .into(),
+    ];
+    rows.extend(preview.hits.iter().map(|(_, message)| -> Element {
+        grid((
+            line(model::recipient_name(&message.sender).to_string()).font_size(13.0),
+            line(message.subject.clone()).font_size(13.0).foreground(ThemeRef::SecondaryText).grid_column(1),
+        ))
+        .columns([GridLength::Pixel(200.0), GridLength::Star(1.0)])
+        .column_spacing(12.0)
+        .into()
+    }));
+    if preview.total > preview.hits.len() {
+        rows.push(text_block(format!("y {} más", preview.total - preview.hits.len())).font_size(12.0).foreground(ThemeRef::SecondaryText).into());
+    }
+    if !preview.missing.is_empty() {
+        rows.push(
+            InfoBar::new("")
+                .warning()
+                .message(format!("La carpeta de destino no existe en {}: ahí la regla no moverá nada hasta que la crees.", preview.missing.join(", ")))
+                .is_closable(false)
+                .into(),
+        );
+    }
+    let existing: Element = if preview.total > 0 {
+        button(if preview.total == 1 { "Activar y aplicar a este".to_string() } else { format!("Activar y aplicar a estos {}", preview.total) })
+            .on_click(|| store::rules::activate(true))
+            .into()
+    } else {
+        Element::Empty
+    };
+    rows.push(
+        hstack((
+            button("Activar para el correo nuevo").accent().on_click(|| store::rules::activate(false)),
+            existing,
+            button("Cancelar").on_click(store::rules::cancel_preview),
+        ))
+        .spacing(8.0)
+        .into(),
+    );
+    border(vstack(rows).spacing(6.0))
+        .padding(Thickness::uniform(12.0))
+        .corner_radius(6.0)
+        .border_brush(ThemeRef::CardStroke)
+        .border_thickness(Thickness::uniform(1.0))
+        .with_key(format!("vista-regla:{}", preview.rule.id))
+        .into()
 }
 
 fn undo_send_picker(state: &AppState) -> Element {
@@ -5068,6 +5164,24 @@ fn settings_view(state: &AppState) -> Element {
                 "Sincronización automática",
                 "Busca correo nuevo cada 5 minutos.",
                 ToggleSwitch::new(state.settings.background_sync).on_toggled(store::set_background_sync),
+            ),
+            setting_card(
+                "\u{E75B}",
+                "Seguir activo al cerrar la ventana",
+                "Pulse Mail se queda junto al reloj y sigue avisando. Para salir, clic derecho en su icono.",
+                ToggleSwitch::new(state.settings.keep_running).on_toggled(store::set_keep_running),
+            ),
+            setting_card(
+                "\u{E7E8}",
+                "Iniciar con Windows",
+                "Se abre junto al reloj al iniciar sesión, sin mostrar la ventana.",
+                ToggleSwitch::new(state.starts_with_windows).on_toggled(store::set_start_with_windows),
+            ),
+            setting_card(
+                "\u{E715}",
+                "App de correo predeterminada",
+                "Abre aquí los enlaces de correo de cualquier web y los archivos .eml. Windows pide elegirlo en su Configuración: MAILTO y .eml.",
+                button("Elegir en Windows").on_click(activation::open_default_apps),
             ),
             setting_card(
                 icons::CODE,

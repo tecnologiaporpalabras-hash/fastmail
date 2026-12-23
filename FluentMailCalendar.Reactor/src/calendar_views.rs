@@ -2,6 +2,7 @@
 //! de dia, semana, mes y año; y panel de detalle del evento elegido.
 
 use super::*;
+use crate::calendar_drag::{self, Board, Place};
 use crate::model::{CalendarInfo, EventAttendee};
 use crate::pim_views::{all_tasks, day_number, side_panel, tint, today};
 use crate::planner::{self, AgendaItem, CalendarMode, DaySlot};
@@ -118,7 +119,7 @@ pub fn calendar_view(state: &AppState) -> Element {
         border(sidebar),
         grid((
             calendar_toolbar(state),
-            border(vstack((notice_bar(&state.calendar_notice), access_requests(state))).spacing(8.0)).grid_row(1),
+            border(vstack((notice_bar(&state.calendar_notice), access_requests(state), border(crate::event_views::banner(state)), border(crate::event_views::import_card(state)))).spacing(8.0)).grid_row(1),
             border(body).with_key(view_key).grid_row(2),
         ))
         .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
@@ -128,7 +129,12 @@ pub fn calendar_view(state: &AppState) -> Element {
     ))
     .columns([GridLength::Pixel(if narrow { 0.0 } else { SIDEBAR_WIDTH }), GridLength::Star(1.0), detail_width]);
     // El dialogo va aparte, como los del correo.
-    border(grid((border(grid((crate::event_views::delete_dialog(state),))), view))).into()
+    border(grid((
+        border(grid((crate::event_views::delete_dialog(state),))),
+        view,
+        border(grid((crate::event_views::move_dialog(state),))),
+    )))
+    .into()
 }
 
 /// El evento elegido o, si se esta cambiando, su formulario.
@@ -229,6 +235,7 @@ fn calendar_toolbar(state: &AppState) -> Element {
                     .on_click(store::toggle_calendar_tasks)
                     .build()
             },
+            fluent::icon_tool("\u{E8B5}", "Importar citas de un archivo .ics").on_click(crate::store::ics::pick_ics).build(),
             fluent::icon_tool(icons::SYNC, "Actualizar")
                 .on_click(|| {
                     store::refresh_calendar();
@@ -814,9 +821,8 @@ fn day_header(day: NaiveDate) -> Element {
 }
 
 /// Bloque de evento: fondo con el color del calendario y una barra a la izquierda.
-fn event_chip(state: &AppState, event: &CalendarEvent, selected: bool, detail: u8) -> Element {
+fn event_chip(state: &AppState, event: &CalendarEvent, selected: bool, detail: u8, place: Place) -> Element {
     let color = event_color(state, event);
-    let key = event.key();
     let mut lines: Vec<Element> = vec![line(event.title.clone()).font_size(12.0).semibold().into()];
     if detail >= 1 {
         lines.push(line(planner::time_span(event)).font_size(11.0).foreground(ThemeRef::SecondaryText).into());
@@ -828,15 +834,14 @@ fn event_chip(state: &AppState, event: &CalendarEvent, selected: bool, detail: u
         "" => format!("{}\n{}", event.title, planner::time_span(event)),
         place => format!("{}\n{}\n{place}", event.title, planner::time_span(event)),
     };
-    border(vstack(lines))
+    let chip = border(vstack(lines))
         .padding(Thickness { left: 6.0, top: 2.0, right: 4.0, bottom: 2.0 })
         .corner_radius(5.0)
         .background(tint(color, if selected { 110 } else if event.cancelled { 18 } else { 44 }))
         .border_brush(color)
         .border_thickness(Thickness { left: 3.0, top: 0.0, right: 0.0, bottom: 0.0 })
-        .tooltip(tooltip)
-        .on_tapped(move || store::select_event(Some(key.clone())))
-        .into()
+        .tooltip(tooltip);
+    calendar_drag::draggable(state, event, color, place, chip)
 }
 
 /// Semana o dia con las horas en vertical. Los eventos van a su altura y se reparten el ancho
@@ -850,6 +855,18 @@ fn time_grid(state: &AppState, days: &[NaiveDate], events: &[CalendarEvent], tas
 
     let headers: Vec<Element> =
         days.iter().enumerate().map(|(index, day)| border(day_header(*day)).grid_column(index as i32 + 1).into()).collect();
+
+    let place = |board: Board, column: usize, minute: i64, height: f64| Place {
+        board,
+        column: column as i64,
+        columns: days.len() as i64,
+        row: 0,
+        rows: 1,
+        minute,
+        first_minute: first_hour * 60,
+        minute_px: hour_height / 60.0,
+        height,
+    };
 
     let banners: Vec<Vec<CalendarEvent>> =
         days.iter().map(|day| planner::events_on(events, *day).into_iter().filter(planner::is_banner).collect()).collect();
@@ -869,18 +886,20 @@ fn time_grid(state: &AppState, days: &[NaiveDate], events: &[CalendarEvent], tas
                     let color = event_color(state, event);
                     let key = event.key();
                     let is_selected = selected == Some(key.as_str());
-                    border(line(event.title.clone()).font_size(11.5).semibold().foreground(WHITE))
+                    let chip = border(line(event.title.clone()).font_size(11.5).semibold().foreground(WHITE))
                         .padding(Thickness::xy(6.0, 2.0))
                         .corner_radius(4.0)
                         .background(if is_selected { tint(color, 200) } else { color })
-                        .tooltip(event.title.clone())
-                        .on_tapped(move || store::select_event(Some(key.clone())))
-                        .into()
+                        .tooltip(event.title.clone());
+                    calendar_drag::draggable(state, event, color, place(Board::Banners, index, 0, 0.0), chip)
                 })
                 .collect();
             chips.extend(due[index].iter().map(|(account, task)| task_chip(account, task, true)));
             vstack(chips).spacing(2.0).margin(Thickness::xy(2.0, 2.0)).grid_column(index as i32 + 1).into()
         }));
+        cells.push(
+            border(calendar_drag::layer(Board::Banners, days.len() as i64, 1)).grid_column(1).grid_column_span(days.len() as i32).into(),
+        );
         grid(cells).columns(columns.clone()).grid_row(1).into()
     };
 
@@ -932,7 +951,7 @@ fn time_grid(state: &AppState, days: &[NaiveDate], events: &[CalendarEvent], tas
                     let height = ((slot.end_minute - slot.start_minute) as f64 * minute_px - 2.0).max(18.0);
                     bottom = bottom.max(top + height + 2.0);
                     let detail = if height >= 54.0 { 2 } else if height >= 36.0 { 1 } else { 0 };
-                    border(event_chip(state, &slot.event, selected == Some(slot.event.key().as_str()), detail))
+                    border(event_chip(state, &slot.event, selected == Some(slot.event.key().as_str()), detail, place(Board::Hours, index, slot.start_minute, height)))
                         .height(height)
                         .vertical_alignment(VerticalAlignment::Top)
                         .margin(Thickness { left: 2.0, top: top + 1.0, right: 2.0, bottom: 0.0 })
@@ -963,6 +982,7 @@ fn time_grid(state: &AppState, days: &[NaiveDate], events: &[CalendarEvent], tas
         }
         body.push(grid(layers).grid_column(index as i32 + 1).into());
     }
+    body.push(border(calendar_drag::layer(Board::Hours, days.len() as i64, 1)).grid_column(1).grid_column_span(days.len() as i32).into());
     // Hora actual en la columna de horas, en rojo, como referencia de «ahora».
     if days.contains(&today()) && (first_hour * 60..last_hour * 60).contains(&now_minute) {
         let top = (now_minute - first_hour * 60) as f64 * minute_px;
@@ -1042,9 +1062,19 @@ fn month_grid(state: &AppState, day: NaiveDate, events: &[CalendarEvent], tasks:
                     .corner_radius(4.0)
                     .background(if is_selected { tint(color, 60) } else { Color::transparent() })
                 };
-                chip.tooltip(format!("{}\n{}", event.title, planner::time_span(event)))
-                    .on_tapped(move || store::select_event(Some(key.clone())))
-                    .into()
+                let place = Place {
+                    board: Board::Month,
+                    column: index % 7,
+                    columns: 7,
+                    row: index / 7,
+                    rows: 6,
+                    minute: 0,
+                    first_minute: 0,
+                    minute_px: 1.0,
+                    height: 0.0,
+                };
+                let chip = chip.tooltip(format!("{}\n{}", event.title, planner::time_span(event)));
+                calendar_drag::draggable(state, event, color, place, chip)
             })
             .collect();
         let room = MAX_CHIPS.saturating_sub(items.len());
@@ -1083,6 +1113,7 @@ fn month_grid(state: &AppState, day: NaiveDate, events: &[CalendarEvent], tasks:
                 .into(),
         );
     }
+    cells.push(border(calendar_drag::layer(Board::Month, 7, 6)).grid_row(1).grid_row_span(6).grid_column_span(7).into());
     let mut rows = vec![GridLength::Auto];
     rows.extend([GridLength::Star(1.0); 6]);
     grid(cells).columns([GridLength::Star(1.0); 7]).rows(rows).into()

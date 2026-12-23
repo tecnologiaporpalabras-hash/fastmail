@@ -290,6 +290,8 @@ pub struct EventChange {
     pub title: Option<String>,
     pub location: Option<String>,
     pub times: Option<EventTimes>,
+    /// La lista entera de invitados tras el cambio: a los nuevos se les invita y a los demas se les avisa.
+    pub guests: Option<Vec<EventAttendee>>,
 }
 
 /// Hora local, sin zona. El fin, excluido, como en `NewEvent`.
@@ -397,6 +399,7 @@ pub struct NewEvent {
     pub end: chrono::NaiveDateTime,
     pub all_day: bool,
     pub location: String,
+    pub notes: String,
     pub recurrence: Option<crate::quick_add::Recurrence>,
 }
 
@@ -803,6 +806,10 @@ pub struct UserSettings {
     pub auto_replies: std::collections::BTreeMap<String, AutoReply>,
     pub default_signature_name: String,
     pub background_sync: bool,
+    /// Al cerrar la ventana la app sigue sincronizando y avisando, con su icono junto al reloj.
+    pub keep_running: bool,
+    /// Ya se ha contado, la primera vez que se cerro la ventana.
+    pub keep_running_explained: bool,
     /// Muestra y redacta en HTML con WebView2. Sin el, el motor no llega a cargarse.
     pub html_view: bool,
     /// Subraya las faltas al redactar, con los diccionarios de Windows.
@@ -898,6 +905,8 @@ impl Default for UserSettings {
             rules: Vec::new(),
             auto_replies: Default::default(),
             background_sync: true,
+            keep_running: true,
+            keep_running_explained: false,
             html_view: true,
             spellcheck: true,
             selection_color: DEFAULT_SELECTION_COLOR.to_string(),

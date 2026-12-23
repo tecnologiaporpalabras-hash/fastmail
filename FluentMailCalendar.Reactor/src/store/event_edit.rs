@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 
-use super::calendar::refresh_calendar;
+use super::calendar::{Banner, refresh_calendar};
 use super::{AppState, BodyState, Notice, Severity, body_key, mutate, read, set_notice, spawn};
-use crate::model::{CalendarEvent, EventChange, EventResponse, EventScope, EventTimes, FolderRole, Invitation, MailAccount, MailMessage};
+use crate::model::{CalendarEvent, EventAttendee, EventChange, EventResponse, EventScope, EventTimes, FolderRole, Invitation, MailAccount, MailMessage};
+use crate::model::{is_valid_address, parse_recipients, recipient_address, recipient_name};
 use crate::{connectors, planner, storage};
 
 /// Lo escrito en el formulario. Fechas y horas son texto hasta que se guarda.
@@ -15,6 +16,9 @@ pub struct EventEditor {
     pub event: CalendarEvent,
     pub title: String,
     pub location: String,
+    pub guests: Vec<EventAttendee>,
+    /// Lo que se esta escribiendo para invitar.
+    pub new_guests: String,
     pub all_day: bool,
     pub start_day: String,
     pub start_time: String,
@@ -82,6 +86,7 @@ impl EventEditor {
             event: event.clone(),
             title: single_line(&event.title),
             location: single_line(&event.location),
+            guests: event.attendees.clone(),
             all_day: event.all_day,
             start_day: day_text(start.date()),
             start_time: time_text(if event.all_day { NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default() } else { start.time() }),
@@ -137,15 +142,46 @@ impl EventEditor {
         }
     }
 
+    /// Pasa a la lista las direcciones escritas. El error dice cual no vale.
+    pub fn add_guests(&mut self) -> Result<(), String> {
+        for item in parse_recipients(&self.new_guests) {
+            let email = recipient_address(&item).to_string();
+            if !is_valid_address(&email) || email.contains([';', ',', ':', '"', '<', '>']) {
+                return Err(format!("«{}» no es una dirección de correo.", item.trim()));
+            }
+            if !self.guests.iter().any(|guest| guest.email.eq_ignore_ascii_case(&email)) {
+                self.guests.push(EventAttendee {
+                    name: recipient_name(&item).to_string(),
+                    email,
+                    response: "none".to_string(),
+                    kind: "required".to_string(),
+                });
+            }
+        }
+        self.new_guests.clear();
+        Ok(())
+    }
+
+    /// Los que se invitan y los que se quitan.
+    pub fn guest_changes(&self) -> (Vec<&EventAttendee>, Vec<&EventAttendee>) {
+        let missing = |list: &[EventAttendee], guest: &EventAttendee| !list.iter().any(|other| other.email.eq_ignore_ascii_case(&guest.email));
+        (
+            self.guests.iter().filter(|guest| missing(&self.event.attendees, guest)).collect(),
+            self.event.attendees.iter().filter(|guest| missing(&self.guests, guest)).collect(),
+        )
+    }
+
     pub fn change(&self) -> Result<EventChange, String> {
         if self.title.trim().is_empty() {
             return Err("Escribe un título.".to_string());
         }
+        let (added, removed) = self.guest_changes();
         let times = if self.series { None } else { Some(self.times()?).filter(|times| Some(*times) != self.before.2) };
         Ok(EventChange {
             title: (self.title != self.before.0).then(|| self.title.trim().to_string()),
             location: (self.location != self.before.1).then(|| self.location.trim().to_string()),
             times,
+            guests: (!added.is_empty() || !removed.is_empty()).then(|| self.guests.clone()),
         })
     }
 }
@@ -210,9 +246,16 @@ pub fn update_editor(change: impl FnOnce(&mut EventEditor)) {
     }
 }
 
+pub fn invite() {
+    let Some(mut editor) = read(|state| state.cal.editor.clone()).filter(|editor| !editor.saving) else { return };
+    editor.error = editor.add_guests().err();
+    mutate(|state| state.cal.editor = Some(editor));
+}
+
 pub fn save_edit() {
-    let Some(editor) = read(|state| state.cal.editor.clone()).filter(|editor| !editor.saving) else { return };
-    let change = match editor.change() {
+    let Some(mut editor) = read(|state| state.cal.editor.clone()).filter(|editor| !editor.saving) else { return };
+    // Lo escrito sin pulsar «Invitar» tambien cuenta.
+    let change = match editor.add_guests().and_then(|()| editor.change()) {
         Ok(change) if change.is_empty() => return cancel_edit(),
         Ok(change) => change,
         Err(error) => {
@@ -245,9 +288,12 @@ pub fn save_edit() {
         let result = connectors::update_event(&account, &event, &change, scope);
         let saved = result.is_ok();
         mutate(|state| match result {
-            Ok(()) => {
+            Ok(warning) => {
                 state.cal.editor = None;
-                state.cal.event_notice = Some(Notice::new(Severity::Success, "Cambios guardados."));
+                state.cal.event_notice = Some(match warning {
+                    Some(warning) => Notice::new(Severity::Warning, warning),
+                    None => Notice::new(Severity::Success, "Cambios guardados."),
+                });
                 // Lo cambiado se ve ya; la recarga trae lo demas.
                 if let Some(found) = state.calendar_events.iter_mut().find(|found| found.key() == event.key()) {
                     apply_change(found, &change);
@@ -277,6 +323,9 @@ fn apply_change(event: &mut CalendarEvent, change: &EventChange) {
     if let Some(location) = &change.location {
         event.location = location.clone();
     }
+    if let Some(guests) = &change.guests {
+        event.attendees = guests.clone();
+    }
     if let Some(times) = &change.times {
         event.all_day = times.all_day;
         event.start_epoch = Some(epoch(times.start));
@@ -289,6 +338,130 @@ fn note_consent(state: &mut AppState, account_id: &str, error: &str) {
     if error.contains(connectors::oauth::NEEDS_CALENDAR_CONSENT) {
         state.cal.needs_consent = Some(account_id.to_string());
     }
+}
+
+// ---------- Mover ----------
+
+/// Invitados que recibiran un aviso si el evento cambia: quien lo organiza no se avisa a si mismo.
+pub fn guest_count(event: &CalendarEvent) -> usize {
+    event
+        .attendees
+        .iter()
+        .filter(|person| person.kind != "resource" && person.response != "organizer" && !person.email.eq_ignore_ascii_case(&event.organizer_email))
+        .count()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Move {
+    pub event: CalendarEvent,
+    pub from: EventTimes,
+    pub to: EventTimes,
+}
+
+fn times_of(event: &CalendarEvent) -> Option<EventTimes> {
+    let start = event.start_epoch.and_then(local)?;
+    let end = event.end_epoch.and_then(local).unwrap_or(start).max(start);
+    Some(EventTimes { start, end, all_day: event.all_day })
+}
+
+/// Cuando quedaria al moverlo esos dias y minutos. Un cambio de hora no altera la que se lee.
+pub fn moved(event: &CalendarEvent, days: i64, minutes: i64) -> Option<EventTimes> {
+    let from = times_of(event)?;
+    let by = Duration::days(days) + Duration::minutes(if event.all_day { 0 } else { minutes });
+    Some(EventTimes { start: from.start.checked_add_signed(by)?, end: from.end.checked_add_signed(by)?, ..from })
+}
+
+/// Mueve la cita arrastrada; si tiene invitados, antes pregunta.
+pub fn ask_move(event: &CalendarEvent, days: i64, minutes: i64) {
+    let (Some(from), Some(to)) = (times_of(event), moved(event, days, minutes)) else { return };
+    let job = Move { event: event.clone(), from, to };
+    if guest_count(event) > 0 {
+        mutate(|state| state.cal.confirm_move = Some(job));
+    } else {
+        run_move(job, true);
+    }
+}
+
+pub fn close_move(accepted: bool) {
+    let job = mutate(|state| state.cal.confirm_move.take());
+    if let Some(job) = job.filter(|_| accepted) {
+        // Deshacerlo mandaria otro aviso: con invitados no se ofrece.
+        run_move(job, false);
+    }
+}
+
+pub fn undo_move() {
+    let job = mutate(|state| state.cal.banner.take()).and_then(|banner| banner.undo);
+    if let Some(job) = job {
+        run_move(job, false);
+    }
+}
+
+pub fn dismiss_banner() {
+    if read(|state| state.cal.banner.is_some()) {
+        mutate(|state| state.cal.banner = None);
+    }
+}
+
+fn when_text(times: &EventTimes) -> String {
+    let day = planner::short_date(times.start.date());
+    if times.all_day { format!("al {day}") } else { format!("al {day} a las {}", times.start.format("%H:%M")) }
+}
+
+fn run_move(job: Move, can_undo: bool) {
+    let change = EventChange { times: Some(job.to), ..EventChange::default() };
+    let mut after = job.event.clone();
+    apply_change(&mut after, &change);
+    let banner = Banner {
+        notice: Notice::new(
+            Severity::Success,
+            format!("«{}» movida {}.{}", job.event.title, when_text(&job.to), if job.event.recurring { " El resto de la serie sigue igual." } else { "" }),
+        ),
+        undo: can_undo.then(|| Move { event: after.clone(), from: job.to, to: job.from }),
+    };
+    let key = job.event.key();
+    let place = move |state: &mut AppState, event: &CalendarEvent| {
+        let AppState { calendar_events, local_events, .. } = state;
+        if let Some(found) = calendar_events.iter_mut().chain(local_events.iter_mut()).find(|found| found.key() == key) {
+            found.start_epoch = event.start_epoch;
+            found.end_epoch = event.end_epoch;
+            found.time = event.time.clone();
+        }
+    };
+    if job.event.account_id.is_empty() {
+        return mutate(|state| {
+            place(state, &after);
+            state.cal.banner = Some(banner);
+        });
+    }
+    let Some(account) = account_of(&job.event) else { return };
+    if !start_work() {
+        return;
+    }
+    // Se ve ya en su sitio nuevo; si el servidor lo rechaza, vuelve.
+    mutate(|state| {
+        state.cal.banner = None;
+        place(state, &after);
+    });
+    spawn("move-event", move || {
+        let result = connectors::update_event(&account, &job.event, &change, EventScope::One);
+        let saved = result.is_ok();
+        mutate(|state| {
+            state.cal.working = false;
+            state.cal.banner = Some(match result {
+                Ok(None) => banner,
+                Ok(Some(warning)) => Banner { notice: Notice::new(Severity::Warning, warning), undo: None },
+                Err(error) => {
+                    place(state, &job.event);
+                    note_consent(state, &account.id, &error);
+                    Banner { notice: Notice::new(Severity::Error, format!("No se ha podido mover «{}»: {error}", job.event.title)), undo: None }
+                }
+            });
+        });
+        if saved {
+            refresh_calendar();
+        }
+    });
 }
 
 // ---------- Borrar ----------
@@ -468,6 +641,33 @@ mod tests {
         assert_eq!((change.title.as_deref(), change.location, change.times), (Some("Comité"), None, None));
         editor.title = " ".into();
         assert!(editor.change().is_err());
+    }
+
+    #[test]
+    fn dragging_keeps_the_length_and_the_hour() {
+        let event = meeting();
+        let to = moved(&event, 1, 60).expect("movida");
+        assert_eq!((to.start.to_string(), to.end.to_string()), ("2026-12-15 10:00:00".into(), "2026-12-15 11:30:00".into()));
+        // Al cruzar el cambio de hora sigue a las 9:00.
+        assert_eq!(moved(&event, 120, 0).expect("movida").start.hour(), 9);
+        let whole = CalendarEvent { all_day: true, ..event };
+        assert_eq!(moved(&whole, 2, 45).expect("movida").start.minute(), 0);
+    }
+
+    #[test]
+    fn guests_are_added_and_removed() {
+        let mut event = meeting();
+        event.attendees = vec![EventAttendee { email: "eva@x.com".into(), ..EventAttendee::default() }];
+        let mut editor = EventEditor::new(&event);
+        editor.new_guests = "\"Gil, Luis\" <luis@x.com>; EVA@x.com".into();
+        editor.add_guests().expect("validas");
+        assert_eq!((editor.guests.len(), editor.guests[1].name.as_str(), editor.new_guests.as_str()), (2, "Gil, Luis", ""));
+        editor.guests.remove(0);
+        let (added, removed) = editor.guest_changes();
+        assert_eq!((added[0].email.as_str(), removed[0].email.as_str()), ("luis@x.com", "eva@x.com"));
+        assert_eq!(editor.change().expect("cambio").guests.map(|guests| guests.len()), Some(1));
+        editor.new_guests = "luis".into();
+        assert!(editor.add_guests().is_err());
     }
 
     #[test]

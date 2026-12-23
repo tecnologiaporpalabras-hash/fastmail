@@ -293,6 +293,22 @@ pub fn parent(element: &IInspectable) -> Option<IInspectable> {
     }
 }
 
+/// Ancho y alto con los que se ha dibujado un control.
+pub fn actual_size(element: &IInspectable) -> Option<(f64, f64)> {
+    /// `get_ActualWidth` en IFrameworkElement; `get_ActualHeight` va detras.
+    const ACTUAL_WIDTH_SLOT: usize = 13;
+    let framework = query(element, &IFRAMEWORK_ELEMENT)?;
+    let mut size = [0.0_f64; 2];
+    for (index, value) in size.iter_mut().enumerate() {
+        // SAFETY: firmas `get_ActualWidth(out f64)` y `get_ActualHeight(out f64)`.
+        unsafe {
+            let get: GetF64 = std::mem::transmute(method(&framework, ACTUAL_WIDTH_SLOT + index));
+            get(framework.as_raw(), value).ok().ok()?;
+        }
+    }
+    Some((size[0], size[1]))
+}
+
 /// `UIElement.ManipulationMode = mode`. Devuelve el valor que queda puesto.
 pub fn set_manipulation_mode(element: &IInspectable, mode: u32) -> Option<u32> {
     let ui = query(element, &IUI_ELEMENT)?;

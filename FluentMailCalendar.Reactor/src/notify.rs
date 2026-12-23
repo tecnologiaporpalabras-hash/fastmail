@@ -446,15 +446,9 @@ pub fn set_unread_badge(count: u32) {
     }
 }
 
-/// "Salir" de Archivo: cierra la ventana como su boton X, para que todo se guarde igual.
-pub fn close_main_window() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-    if let Some(window) = main_window() {
-        // SAFETY: la ventana es de este hilo y WM_CLOSE no lleva parametros.
-        unsafe {
-            PostMessageW(window, WM_CLOSE, 0, 0);
-        }
-    }
+/// El boton de la barra de tareas se ha creado de nuevo, sin numero.
+pub fn forget_badge() {
+    SHOWN_BADGE.with(|shown| shown.set(None));
 }
 
 const MAIN_TITLE: &str = "Pulse Mail";
@@ -468,15 +462,22 @@ fn window_title(window: windows_sys::Win32::Foundation::HWND) -> String {
 }
 
 fn main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    // SAFETY: la ventana es de este hilo.
+    own_main_window().filter(|window| unsafe { IsWindowVisible(*window) } != 0)
+}
+
+/// La ventana principal de este hilo, aunque este escondida.
+pub fn own_main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GW_OWNER, GetWindow, IsWindowVisible};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GW_OWNER, GetWindow};
 
     unsafe extern "system" fn pick(window: HWND, found: LPARAM) -> i32 {
         // SAFETY: `found` apunta al `HWND` de `main_window`, vivo durante la enumeracion.
         unsafe {
             // Las ventanas aparte (redaccion, correos) llevan otro titulo: solo vale la principal.
-            if window_title(window) == MAIN_TITLE && IsWindowVisible(window) != 0 && GetWindow(window, GW_OWNER).is_null() {
+            if window_title(window) == MAIN_TITLE && GetWindow(window, GW_OWNER).is_null() {
                 *(found as *mut HWND) = window;
                 return 0;
             }
@@ -647,8 +648,9 @@ fn overlay_size(window: windows_sys::Win32::Foundation::HWND) -> i32 {
 // ---------- Una sola ventana ----------
 
 /// Si ya hay una ventana de esta misma app abierta, la trae al frente y devuelve `true` para que
-/// este proceso termine. Pasa al pulsar un aviso: Windows abre la app otra vez.
-pub fn hand_off_to_running_instance() -> bool {
+/// este proceso termine. Pasa al pulsar un aviso: Windows abre la app otra vez. `request` es el enlace
+/// o el archivo que hay que abrir alli.
+pub fn hand_off_to_running_instance(request: Option<&str>) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
@@ -667,9 +669,30 @@ pub fn hand_off_to_running_instance() -> bool {
         !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS
     };
     if already_running {
-        bring_to_front(&exe, false);
+        let mut window = bring_to_front(&exe, false);
+        if let Some(request) = request {
+            // Puede estar arrancando todavia: se insiste unos segundos.
+            for _ in 0..40 {
+                if !window.is_null() && send_request(window, request) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                window = bring_to_front(&exe, false);
+            }
+        }
     }
     already_running
+}
+
+/// `true` si la otra copia lo ha recogido.
+fn send_request(window: windows_sys::Win32::Foundation::HWND, request: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA};
+    let data = COPYDATASTRUCT { dwData: crate::activation::COPY_TAG, cbData: request.len() as u32, lpData: request.as_ptr() as *mut _ };
+    let mut taken = 0;
+    // SAFETY: Windows copia el texto antes de volver; `data` y `request` viven hasta entonces.
+    let sent = unsafe { SendMessageTimeoutW(window, WM_COPYDATA, 0, &raw const data as isize, SMTO_ABORTIFHUNG, 5000, &mut taken) };
+    sent != 0 && taken == 1
 }
 
 fn process_path(process_id: u32) -> Option<String> {
@@ -699,10 +722,10 @@ fn show_main_window() {
 }
 
 /// `own`: la ventana de este proceso; si no, la de otro proceso con el mismo ejecutable.
-fn bring_to_front(exe: &str, own: bool) {
+fn bring_to_front(exe: &str, own: bool) -> windows_sys::Win32::Foundation::HWND {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
+        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
         SetForegroundWindow, ShowWindow,
     };
 
@@ -716,7 +739,9 @@ fn bring_to_front(exe: &str, own: bool) {
         // SAFETY: `search` apunta a la `Search` de `bring_to_front`, viva durante la enumeracion.
         unsafe {
             let search = &mut *(search as *mut Search);
-            if IsWindowVisible(window) == 0 || !GetWindow(window, GW_OWNER).is_null() {
+            // La principal cuenta aunque este escondida junto al reloj.
+            let shown = IsWindowVisible(window) != 0 || window_title(window) == MAIN_TITLE;
+            if !shown || !GetWindow(window, GW_OWNER).is_null() {
                 return 1;
             }
             let mut process_id = 0;
@@ -738,10 +763,13 @@ fn bring_to_front(exe: &str, own: bool) {
         if !search.found.is_null() {
             if IsIconic(search.found) != 0 {
                 ShowWindow(search.found, SW_RESTORE);
+            } else if IsWindowVisible(search.found) == 0 {
+                ShowWindow(search.found, SW_SHOW);
             }
             SetForegroundWindow(search.found);
         }
     }
+    search.found
 }
 
 #[cfg(test)]

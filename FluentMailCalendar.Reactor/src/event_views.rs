@@ -2,22 +2,13 @@
 //! el calendario y en el lector de correo.
 
 use super::*;
-use crate::model::{EventResponse, EventScope, Invitation};
+use crate::model::{EventAttendee, EventResponse, EventScope, Invitation};
 use crate::planner;
 use crate::store::calendar as cal;
 use crate::store::event_edit::{self, EventEditor};
 
 fn secondary(text: impl Into<String>) -> TextBlock {
     text_block(text).font_size(12.0).foreground(ThemeRef::SecondaryText).wrap()
-}
-
-/// Invitados que recibiran un aviso si el evento cambia: quien lo organiza no se avisa a si mismo.
-fn guests(event: &CalendarEvent) -> usize {
-    event
-        .attendees
-        .iter()
-        .filter(|person| person.kind != "resource" && person.response != "organizer" && !person.email.eq_ignore_ascii_case(&event.organizer_email))
-        .count()
 }
 
 fn guests_text(count: usize) -> String {
@@ -98,7 +89,7 @@ pub fn delete_dialog(state: &AppState) -> Element {
     let mut text = String::new();
     if let Some(event) = event {
         text = format!("«{}» se borrará del calendario. No se puede deshacer desde Pulse Mail.", event.title);
-        let count = guests(event);
+        let count = event_edit::guest_count(event);
         if event.can_edit && !event.cancelled && count > 0 {
             text.push_str(&format!("\n\nTu calendario avisará de la anulación a {}.", guests_text(count)));
         }
@@ -179,11 +170,22 @@ pub fn event_form(state: &AppState, editor: &EventEditor) -> Element {
         .with_key(format!("cuando:{}", editor.all_day))
         .into()
     };
-    let count = guests(event);
-    let warning: Element = if count > 0 {
-        secondary(format!("Al guardar, tu calendario avisará del cambio a {}.", guests_text(count))).into()
-    } else {
+    let (added, removed) = editor.guest_changes();
+    let mut notices = Vec::new();
+    if !added.is_empty() {
+        notices.push(format!("invitará a {}", names(&added)));
+    }
+    if !removed.is_empty() {
+        notices.push(format!("avisará de la anulación a {}", names(&removed)));
+    }
+    let staying = event_edit::guest_count(event).saturating_sub(removed.len());
+    if staying > 0 {
+        notices.push(format!("avisará del cambio a {}", guests_text(staying)));
+    }
+    let warning: Element = if notices.is_empty() {
         Element::Empty
+    } else {
+        secondary(format!("Al guardar, tu calendario {}.", notices.join(" y "))).into()
     };
     let error = editor.error.clone().map(|text| Notice::new(Severity::Error, text));
     vstack((
@@ -192,6 +194,7 @@ pub fn event_form(state: &AppState, editor: &EventEditor) -> Element {
         field("Título", &editor.title, |editor, text| editor.title = text),
         border(when),
         field("Lugar", &editor.location, |editor, text| editor.location = text),
+        guests_field(state, editor),
         warning,
         notice_bar(&error),
         consent_button(state, &event.account_id),
@@ -203,6 +206,195 @@ pub fn event_form(state: &AppState, editor: &EventEditor) -> Element {
     ))
     .spacing(12.0)
     .with_key(format!("editar:{}:{}", event.key(), editor.series))
+    .into()
+}
+
+fn names(people: &[&EventAttendee]) -> String {
+    match people {
+        [one] => if one.name.is_empty() { one.email.clone() } else { one.name.clone() },
+        many => guests_text(many.len()),
+    }
+}
+
+/// Lista de invitados con su aspa y una caja para añadir mas.
+fn guests_field(state: &AppState, editor: &EventEditor) -> Element {
+    if editor.event.account_id.is_empty() {
+        return Element::Empty;
+    }
+    let ready = !editor.saving;
+    let organizer = &editor.event.organizer_email;
+    let rows: Vec<Element> = editor
+        .guests
+        .iter()
+        .map(|guest| {
+            let own = guest.response == "organizer" || (!organizer.is_empty() && guest.email.eq_ignore_ascii_case(organizer));
+            let label = if guest.name.is_empty() { guest.email.clone() } else { guest.name.clone() };
+            let email = guest.email.clone();
+            let remove: Element = if own {
+                secondary("Organiza").into()
+            } else {
+                button("")
+                    .icon(Symbol::Cancel)
+                    .automation_name(format!("Quitar a {label}"))
+                    .subtle()
+                    .enabled(ready)
+                    .on_click(move || event_edit::update_editor(|editor| editor.guests.retain(|guest| guest.email != email)))
+                    .into()
+            };
+            grid((
+                line(one_line(&label, 40)).font_size(13.0).vertical_alignment(VerticalAlignment::Center),
+                border(remove).vertical_alignment(VerticalAlignment::Center).grid_column(1),
+            ))
+            .columns([GridLength::Star(1.0), GridLength::Auto])
+            .tooltip(guest.email.clone())
+            .with_key(format!("invitado:{}", guest.email))
+            .into()
+        })
+        .collect();
+    let set = |text: String| event_edit::update_editor(|editor| editor.new_guests = text);
+    vstack((
+        text_block("Invitados").font_size(14.0),
+        vstack(rows).spacing(2.0),
+        auto_suggest_box(editor.new_guests.clone())
+            .placeholder_text("Nombre o dirección")
+            .items(crate::address_suggestions(state, &editor.new_guests))
+            .enabled(ready)
+            .on_text_changed(set)
+            .on_suggestion_chosen(|item: String| {
+                event_edit::update_editor(|editor| editor.new_guests = item);
+                event_edit::invite();
+            })
+            .on_query_submitted(|_: String| event_edit::invite()),
+        button("Invitar").icon(Symbol::Add).automation_name("Invitar").enabled(ready && !editor.new_guests.trim().is_empty()).on_click(event_edit::invite),
+    ))
+    .spacing(6.0)
+    .into()
+}
+
+/// Pregunta tras arrastrar una cita con invitados.
+pub fn move_dialog(state: &AppState) -> Element {
+    let job = state.cal.confirm_move.as_ref();
+    let text = job.map_or_else(String::new, |job| {
+        let when = if job.to.all_day { String::new() } else { format!(" a las {}", job.to.start.format("%H:%M")) };
+        format!(
+            "«{}» pasará al {}{when}. Tu calendario avisará del cambio a {}.{}",
+            job.event.title,
+            planner::short_date(job.to.start.date()),
+            guests_text(event_edit::guest_count(&job.event)),
+            if job.event.recurring { "\n\nEl resto de la serie sigue igual." } else { "" }
+        )
+    });
+    ContentDialog::new("¿Mover la cita?")
+        .content(text)
+        .primary_button_text("Mover y avisar")
+        .close_button_text("Cancelar")
+        .is_open(job.is_some())
+        .on_closed(|result: ContentDialogResult| event_edit::close_move(result == ContentDialogResult::Primary))
+        .into()
+}
+
+/// Resultado de lo ultimo que se ha movido o importado.
+pub fn banner(state: &AppState) -> Element {
+    let Some(banner) = &state.cal.banner else { return Element::Empty };
+    let bar = match banner.notice.severity {
+        Severity::Info => InfoBar::new("").informational(),
+        Severity::Success => InfoBar::new("").success(),
+        Severity::Warning => InfoBar::new("").warning(),
+        Severity::Error => InfoBar::new("").error(),
+    };
+    let undo: Element = if banner.undo.is_some() {
+        button("Deshacer").on_click(event_edit::undo_move).vertical_alignment(VerticalAlignment::Center).into()
+    } else {
+        Element::Empty
+    };
+    grid((
+        bar.message(banner.notice.text.clone()).is_closable(true).on_closed(event_edit::dismiss_banner),
+        border(undo).grid_column(1),
+    ))
+    .columns([GridLength::Star(1.0), GridLength::Auto])
+    .column_spacing(8.0)
+    .with_key(format!("resultado:{}", banner.notice.text))
+    .into()
+}
+
+/// Lo que trae un archivo `.ics`, antes de copiarlo.
+pub fn import_card(state: &AppState) -> Element {
+    const SHOWN: usize = 5;
+    let Some(import) = &state.cal.import else { return Element::Empty };
+    let total = import.events.len();
+    let mut rows: Vec<Element> = import
+        .events
+        .iter()
+        .take(SHOWN)
+        .filter_map(|item| Some((item, item.events.first()?)))
+        .map(|(item, event)| {
+            let mut when = planner::agenda_label(event.start.date(), crate::pim_views::today());
+            if !event.all_day {
+                when.push_str(&format!(" · {}", event.start.format("%H:%M")));
+            }
+            if let Some(rule) = &event.recurrence {
+                when.push_str(&format!(" · {}", crate::quick_add::recurrence_text(rule)));
+            } else if item.loose {
+                when.push_str(" · se repite");
+            }
+            grid((line(one_line(&event.title, 60)).font_size(13.0), line(when).font_size(12.0).foreground(ThemeRef::SecondaryText).grid_column(1)))
+                .columns([GridLength::Star(1.0), GridLength::Auto])
+                .column_spacing(12.0)
+                .into()
+        })
+        .collect();
+    if total > SHOWN {
+        rows.push(secondary(format!("y {} más", total - SHOWN)).into());
+    }
+    let calendars = state.writable_calendars();
+    let keys: Vec<String> = calendars.iter().map(|calendar| calendar.key()).collect();
+    let labels: Vec<String> = calendars
+        .iter()
+        .map(|calendar| match state.settings.accounts.iter().find(|account| account.id == calendar.account_id) {
+            Some(account) => format!("{} · {}", calendar.name, account.label()),
+            None => calendar.name.clone(),
+        })
+        .collect();
+    let index = keys.iter().position(|key| *key == import.target).unwrap_or(0);
+    let is_caldav = calendars
+        .get(index)
+        .and_then(|calendar| state.settings.accounts.iter().find(|account| account.id == calendar.account_id))
+        .is_some_and(|account| connectors::calendar_backend(account) == Some(connectors::Backend::CalDav));
+    let mut note = "Se copian sin invitados: no se avisa a nadie. Las citas que ya estén no se repiten.".to_string();
+    let loose = import.events.iter().filter(|item| item.loose).count();
+    if loose > 0 && !is_caldav {
+        let what = if loose == 1 { "Una serie tiene".to_string() } else { format!("{loose} series tienen") };
+        note.push_str(&format!(" {what} una repetición que este calendario no admite: se copiará el próximo año, cita a cita."));
+    }
+    let idle = import.done.is_none();
+    let action = match import.done {
+        Some(done) => format!("Importando {done} de {total}…"),
+        None if total == 1 => "Importar 1 cita".to_string(),
+        None => format!("Importar {total} citas"),
+    };
+    card(
+        vstack((
+            text_block(format!("Importar «{}»", import.file)).semibold().wrap(),
+            vstack(rows).spacing(2.0),
+            ComboBox::new(labels.iter().map(String::as_str))
+                .header("Calendario")
+                .selected_index(index as i32)
+                .enabled(idle)
+                .on_selection_changed(move |selected: i32| {
+                    if let Some(key) = usize::try_from(selected).ok().and_then(|index| keys.get(index)) {
+                        crate::store::ics::set_target(key);
+                    }
+                }),
+            secondary(note),
+            hstack((
+                button(action).accent().enabled(idle).on_click(crate::store::ics::run),
+                button("Cancelar").enabled(idle).on_click(crate::store::ics::cancel),
+            ))
+            .spacing(8.0),
+        ))
+        .spacing(8.0),
+    )
+    .with_key(format!("importar:{}:{total}:{idle}", import.file))
     .into()
 }
 

@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::*;
-use crate::model::{EventChange, EventResponse, EventScope, Invitation};
+use crate::model::{EventAttendee, EventChange, EventResponse, EventScope, Invitation};
 
 const UNREADABLE: &str = "El servidor ha devuelto un evento que no se entiende.";
 const GONE: &str = "Este evento ha cambiado en el servidor. Actualiza el calendario y vuelve a intentarlo.";
@@ -15,15 +15,16 @@ fn line_name(line: &str) -> String {
     line.split([';', ':']).next().unwrap_or_default().trim().to_ascii_uppercase()
 }
 
-/// Lineas de cada `VEVENT`, con su `BEGIN` y su `END`, en el orden de `Component::children`.
-fn event_blocks(lines: &[String]) -> Vec<Range<usize>> {
+/// Lineas de cada componente `kind`, con su `BEGIN` y su `END`, en el orden de `Component::children`.
+pub(super) fn blocks_of(lines: &[String], kind: &str) -> Vec<Range<usize>> {
+    let ending = format!(":{kind}");
     let mut blocks = Vec::new();
     let mut depth = 0_usize;
     let mut start = None;
     for (index, line) in lines.iter().enumerate() {
         match line_name(line).as_str() {
             "BEGIN" => {
-                if depth == 1 && line.trim_end().to_ascii_uppercase().ends_with(":VEVENT") {
+                if depth == 1 && line.trim_end().to_ascii_uppercase().ends_with(&ending) {
                     start = Some(index);
                 }
                 depth += 1;
@@ -69,6 +70,41 @@ fn replace_properties(block: &[String], remove: &[&str], add: Vec<String>) -> Ve
     out
 }
 
+/// El evento sin quien lo organiza ni sus invitados. En los avisos, un `ATTENDEE` es a quien escribir:
+/// tambien sobra.
+pub(super) fn without_people(block: &[String]) -> Vec<String> {
+    block.iter().filter(|line| !matches!(line_name(line).as_str(), "ORGANIZER" | "ATTENDEE")).cloned().collect()
+}
+
+/// Las lineas de los que siguen quedan como estaban, con su respuesta; las de los nuevos se escriben.
+fn guest_lines(event: &[String], guests: &[EventAttendee], organizer: &str) -> Vec<String> {
+    let mut current = Vec::new();
+    let mut organized = false;
+    map_properties(event, |name, line| {
+        match name {
+            "ATTENDEE" => current.extend(Property::parse(line).map(|person| (mail_address(&person.value), line.to_string()))),
+            "ORGANIZER" => organized = true,
+            _ => {}
+        }
+        None
+    });
+    let mut lines: Vec<String> = guests
+        .iter()
+        .map(|guest| {
+            if let Some((_, line)) = current.iter().find(|(address, _)| address.eq_ignore_ascii_case(&guest.email)) {
+                return line.clone();
+            }
+            let name: String = guest.name.trim().chars().filter(|ch| *ch != '"' && !ch.is_control()).collect();
+            let name = if name.is_empty() { String::new() } else { format!(";CN=\"{name}\"") };
+            format!("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE{name}:mailto:{}", guest.email.trim())
+        })
+        .collect();
+    if !organized && !lines.is_empty() && !organizer.is_empty() {
+        lines.push(format!("ORGANIZER:mailto:{organizer}"));
+    }
+    lines
+}
+
 /// Escribe un instante como lo hace `reference`: dia suelto, UTC u hora en su zona.
 fn moment_line(name: &str, epoch: i64, reference: &Property, calendar: &Component) -> String {
     let utc = DateTime::from_timestamp(epoch, 0).unwrap_or_default();
@@ -103,7 +139,7 @@ impl Object {
     fn parse(text: &str) -> Result<Self, String> {
         let lines = unfold(text);
         let calendar = parse(text).ok_or(UNREADABLE)?;
-        let blocks = event_blocks(&lines);
+        let blocks = blocks_of(&lines, "VEVENT");
         if blocks.is_empty() || blocks.len() != calendar.children("VEVENT").count() {
             return Err(UNREADABLE.to_string());
         }
@@ -158,7 +194,7 @@ impl Object {
     }
 
     /// El bloque con lo cambiado, la marca de tiempo y el numero de version al dia.
-    fn changed_block(&self, index: usize, block: &[String], change: &EventChange, now: DateTime<Utc>, zone: Tz) -> Vec<String> {
+    fn changed_block(&self, index: usize, block: &[String], change: &EventChange, me: &str, now: DateTime<Utc>, zone: Tz) -> Vec<String> {
         let event = self.event(index);
         let sequence = event.raw("SEQUENCE").parse::<u32>().unwrap_or(0).saturating_add(1);
         let mut remove = vec!["DTSTAMP", "LAST-MODIFIED", "SEQUENCE"];
@@ -190,6 +226,10 @@ impl Object {
                 });
             }
         }
+        if let Some(guests) = &change.guests {
+            remove.push("ATTENDEE");
+            add.extend(guest_lines(block, guests, me));
+        }
         replace_properties(block, &remove, add)
     }
 
@@ -219,8 +259,17 @@ impl Object {
     }
 }
 
-/// Cambia un evento, una sola de sus repeticiones o la serie. `epoch` es el comienzo que se ve.
-pub fn change_event(text: &str, epoch: i64, scope: EventScope, change: &EventChange, now: DateTime<Utc>, zone: Tz) -> Result<String, String> {
+/// Cambia un evento, una sola de sus repeticiones o la serie. `epoch` es el comienzo que se ve y `me`,
+/// quien pasa a organizarlo si se invita a alguien por primera vez.
+pub fn change_event(
+    text: &str,
+    epoch: i64,
+    scope: EventScope,
+    change: &EventChange,
+    me: &str,
+    now: DateTime<Utc>,
+    zone: Tz,
+) -> Result<String, String> {
     let object = Object::parse(text)?;
     if scope == EventScope::Series {
         let master = object.master().ok_or(GONE)?;
@@ -236,26 +285,27 @@ pub fn change_event(text: &str, epoch: i64, scope: EventScope, change: &EventCha
                     title: change.title.clone().filter(|_| !own("SUMMARY")),
                     location: change.location.clone().filter(|_| !own("LOCATION")),
                     times: change.times.filter(|_| index == master),
+                    guests: change.guests.clone(),
                 };
-                (!change.is_empty()).then(|| (index, Some(object.changed_block(index, object.block(index), &change, now, zone))))
+                (!change.is_empty()).then(|| (index, Some(object.changed_block(index, object.block(index), &change, me, now, zone))))
             })
             .collect();
         return Ok(object.rebuild(changed, Vec::new()));
     }
     if let Some(index) = object.moved(epoch) {
-        let block = object.changed_block(index, object.block(index), change, now, zone);
+        let block = object.changed_block(index, object.block(index), change, me, now, zone);
         return Ok(object.rebuild(vec![(index, Some(block))], Vec::new()));
     }
     let master = object.master().ok_or(GONE)?;
     if object.repeats(master) {
         let block = object.detached(master, epoch)?;
-        let block = object.changed_block(master, &block, change, now, zone);
+        let block = object.changed_block(master, &block, change, me, now, zone);
         return Ok(object.rebuild(Vec::new(), vec![block]));
     }
     if !object.starts_at(master, epoch) {
         return Err(GONE.to_string());
     }
-    let block = object.changed_block(master, object.block(master), change, now, zone);
+    let block = object.changed_block(master, object.block(master), change, me, now, zone);
     Ok(object.rebuild(vec![(master, Some(block))], Vec::new()))
 }
 
@@ -281,7 +331,7 @@ pub fn remove_occurrence(text: &str, epoch: i64, now: DateTime<Utc>) -> Result<O
     };
     let start = object.event(master).get("DTSTART").ok_or(UNREADABLE)?;
     let skip = moment_line("EXDATE", original, start, &object.calendar);
-    let block = object.changed_block(master, object.block(master), &EventChange::default(), now, Tz::UTC);
+    let block = object.changed_block(master, object.block(master), &EventChange::default(), "", now, Tz::UTC);
     changed.push((master, Some(replace_properties(&block, &[], vec![skip]))));
     Ok(Some(object.rebuild(changed, Vec::new())))
 }
@@ -474,7 +524,7 @@ mod tests {
     #[test]
     fn one_occurrence_moves_and_the_rest_stay() {
         let change = EventChange { times: Some(at("2026-01-13 17:00", "2026-01-13 18:30")), ..EventChange::default() };
-        let text = change_event(MASTER, madrid("2026-01-12 09:00"), EventScope::One, &change, now(), Tz::Europe__Madrid).expect("cambio");
+        let text = change_event(MASTER, madrid("2026-01-12 09:00"), EventScope::One, &change, "ana@x.com", now(), Tz::Europe__Madrid).expect("cambio");
         let mut starts: Vec<i64> = found(&text).iter().filter_map(|event| event.start_epoch).collect();
         starts.sort();
         assert_eq!(starts, ["2026-01-05 09:00", "2026-01-13 17:00", "2026-01-19 09:00", "2026-01-26 09:00"].map(madrid).to_vec());
@@ -484,7 +534,7 @@ mod tests {
 
         // Volver a cambiarla no crea otra: se edita la que ya es distinta.
         let title = EventChange { title: Some("Examen; final".into()), ..EventChange::default() };
-        let again = change_event(&text, madrid("2026-01-13 17:00"), EventScope::One, &title, now(), Tz::Europe__Madrid).expect("otra vez");
+        let again = change_event(&text, madrid("2026-01-13 17:00"), EventScope::One, &title, "ana@x.com", now(), Tz::Europe__Madrid).expect("otra vez");
         assert_eq!(again.matches("BEGIN:VEVENT").count(), 2);
         assert_eq!(found(&again).iter().filter(|event| event.title == "Examen; final").count(), 1);
         assert_eq!(again.matches("SUMMARY:Aviso").count(), 2, "los avisos no se tocan");
@@ -496,14 +546,33 @@ mod tests {
     }
 
     #[test]
+    fn guests_come_and_go_and_the_rest_keep_their_answer() {
+        let guest = |email: &str| EventAttendee { name: "Luis \"L\" Gil".into(), email: email.into(), ..EventAttendee::default() };
+        let invite = |list: &[&str]| EventChange { guests: Some(list.iter().map(|email| guest(email)).collect()), ..EventChange::default() };
+        let start = madrid("2026-01-12 09:00");
+        let change = |text: &str, scope, change: &EventChange| change_event(text, start, scope, change, "ana@x.com", now(), Tz::Europe__Madrid).expect("cambio");
+        let text = change(MASTER, EventScope::Series, &invite(&["luis@x.com", "eva@x.com"]));
+        assert!(text.replace("\r\n ", "").contains("CN=\"Luis L Gil\":mailto:luis@x.com") && text.contains("ORGANIZER:mailto:ana@x.com"), "{text}");
+        let answered = respond(&text, &["eva@x.com".to_string()], EventResponse::Accept, now()).expect("contestada");
+        let text = change(&answered, EventScope::Series, &invite(&["EVA@x.com", "nuevo@x.com"]));
+        let people: Vec<(String, String)> = found(&text)[0].attendees.iter().map(|person| (person.email.clone(), person.response.clone())).collect();
+        assert_eq!(people, [("eva@x.com".to_string(), "accepted".to_string()), ("nuevo@x.com".to_string(), "none".to_string())]);
+        assert_eq!(text.matches("ORGANIZER").count(), 1);
+        // Solo en una cita, la serie sigue como estaba.
+        let one = change(&text, EventScope::One, &invite(&[]));
+        let counts: Vec<usize> = found(&one).iter().map(|event| event.attendees.len()).collect();
+        assert_eq!((counts.iter().filter(|count| **count == 0).count(), counts.len()), (1, 4));
+    }
+
+    #[test]
     fn the_whole_series_changes_its_name_but_not_its_dates() {
         let title = EventChange { title: Some("Taller".into()), location: Some("Aula 3".into()), ..EventChange::default() };
-        let text = change_event(MASTER, madrid("2026-01-12 09:00"), EventScope::Series, &title, now(), Tz::UTC).expect("serie");
+        let text = change_event(MASTER, madrid("2026-01-12 09:00"), EventScope::Series, &title, "ana@x.com", now(), Tz::UTC).expect("serie");
         assert!(found(&text).iter().all(|event| event.title == "Taller" && event.location == "Aula 3"));
         assert_eq!(found(&text).len(), 4);
         assert!(text.contains("SEQUENCE:1") && text.contains("X-WR-CALNAME:Casa"));
         let times = EventChange { times: Some(at("2026-01-13 17:00", "2026-01-13 18:00")), ..EventChange::default() };
-        assert!(change_event(MASTER, 0, EventScope::Series, &times, now(), Tz::UTC).is_err());
+        assert!(change_event(MASTER, 0, EventScope::Series, &times, "ana@x.com", now(), Tz::UTC).is_err());
     }
 
     #[test]
@@ -512,17 +581,17 @@ mod tests {
         let start = madrid("2026-01-05 09:00");
         let all_day = EventTimes { all_day: true, ..at("2026-01-07 00:00", "2026-01-09 00:00") };
         let change = EventChange { times: Some(all_day), ..EventChange::default() };
-        let text = change_event(&single, start, EventScope::One, &change, now(), Tz::Europe__Madrid).expect("cambio");
+        let text = change_event(&single, start, EventScope::One, &change, "ana@x.com", now(), Tz::Europe__Madrid).expect("cambio");
         let events = found(&text);
         assert_eq!((events.len(), events[0].all_day), (1, true));
         assert_eq!(events[0].end_epoch, Some(local_midnight(day("2026-01-09"))));
-        assert!(change_event(&single, start + 60, EventScope::One, &change, now(), Tz::UTC).is_err());
+        assert!(change_event(&single, start + 60, EventScope::One, &change, "ana@x.com", now(), Tz::UTC).is_err());
         assert_eq!(remove_occurrence(&single, start, now()), Ok(None));
         assert!(remove_occurrence(&single, start + 60, now()).is_err());
 
         // Y de todo el dia a una hora.
         let back = EventChange { times: Some(at("2026-01-07 12:00", "2026-01-07 13:00")), ..EventChange::default() };
-        let text = change_event(&text, local_midnight(day("2026-01-07")), EventScope::One, &back, now(), Tz::Europe__Madrid).expect("vuelta");
+        let text = change_event(&text, local_midnight(day("2026-01-07")), EventScope::One, &back, "ana@x.com", now(), Tz::Europe__Madrid).expect("vuelta");
         assert_eq!(found(&text)[0].start_epoch, Some(madrid("2026-01-07 12:00")));
         assert!(!found(&text)[0].all_day);
     }

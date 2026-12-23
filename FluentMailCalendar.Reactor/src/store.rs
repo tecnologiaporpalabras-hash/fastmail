@@ -9,6 +9,7 @@ pub mod briefing;
 pub mod calendar;
 pub mod digest;
 pub mod event_edit;
+pub mod ics;
 pub mod toast_actions;
 mod background;
 pub mod mail_search;
@@ -18,6 +19,7 @@ pub mod semantic;
 pub mod interest;
 pub mod later;
 pub mod templates;
+mod rule_words;
 pub mod rules;
 pub mod scam;
 pub mod spam;
@@ -316,6 +318,10 @@ const MAX_VISIBLE_CONTACTS: usize = 200;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
     pub page: AppPage,
+    /// La ventana principal esta escondida y la app sigue junto al reloj.
+    pub hidden: bool,
+    /// Se inicia con Windows. Lo dice Windows, no los ajustes.
+    pub starts_with_windows: bool,
     pub settings: UserSettings,
     pub selected_account_id: String,
     pub selected_folder_id: String,
@@ -353,6 +359,8 @@ pub struct AppState {
     /// Pospuestos, envios programados y correos que esperan respuesta.
     pub later: later::Later,
     pub rule_form: rules::RuleForm,
+    /// Regla sin activar y el correo que cogeria.
+    pub rule_preview: Option<rules::RulePreview>,
     /// Aviso dentro de la tarjeta de reglas, para que se vea junto a lo que se ha pulsado.
     pub rule_notice: Option<Notice>,
     /// Cuenta cuya respuesta automatica se edita en Configuración.
@@ -2103,9 +2111,15 @@ pub fn export_eml() {
 
 pub fn pick_eml() {
     spawn("open-eml", || {
-        let Some(path) = rfd::FileDialog::new().set_title("Abrir correo EML").add_filter("Correo electrónico", &["eml"]).pick_file() else {
-            return;
-        };
+        if let Some(path) = rfd::FileDialog::new().set_title("Abrir correo EML").add_filter("Correo electrónico", &["eml"]).pick_file() {
+            open_eml(path);
+        }
+    });
+}
+
+/// Enseña un correo guardado en un archivo.
+pub fn open_eml(path: PathBuf) {
+    spawn("read-eml", move || {
         let parsed = (|| {
             use std::io::Read as _;
             const MAX_EML_BYTES: u64 = 64 * 1024 * 1024;
@@ -2339,6 +2353,61 @@ fn resolve_photo(email: String) {
 
 pub fn set_notify_mail(enabled: bool) {
     save_settings_after(|state| state.settings.notify_mail = enabled);
+}
+
+pub fn set_keep_running(enabled: bool) {
+    save_settings_after(|state| state.settings.keep_running = enabled);
+}
+
+pub fn set_hidden(hidden: bool) {
+    if read(|state| state.hidden) != hidden {
+        mutate(|state| state.hidden = hidden);
+    }
+}
+
+/// La primera vez que se cierra la ventana se cuenta que la app sigue y como salir.
+pub fn explain_background() {
+    if read(|state| state.settings.keep_running_explained) {
+        return;
+    }
+    save_settings_after(|state| state.settings.keep_running_explained = true);
+    notify::show(notify::Toast {
+        title: "Pulse Mail sigue abierto".to_string(),
+        lines: vec![
+            "Seguirá avisándote del correo y las citas desde el icono junto al reloj.".to_string(),
+            "Para salir, clic derecho en el icono. Se cambia en Configuración › General.".to_string(),
+        ],
+        tag: "segundo-plano".to_string(),
+        group: "ayuda",
+        sound: "ms-winsoundevent:Notification.Default",
+        ..notify::Toast::default()
+    });
+}
+
+/// Pregunta a Windows si la app se inicia con el: se puede cambiar tambien desde fuera.
+pub fn check_startup() {
+    spawn("startup-state", || {
+        let enabled = crate::startup::is_enabled();
+        if read(|state| state.starts_with_windows) != enabled {
+            mutate(|state| state.starts_with_windows = enabled);
+        }
+    });
+}
+
+pub fn set_start_with_windows(enabled: bool) {
+    // El interruptor tambien llama al recibir su valor.
+    if read(|state| state.starts_with_windows) == enabled {
+        return;
+    }
+    mutate(|state| state.starts_with_windows = enabled);
+    spawn("startup-change", move || {
+        if let Err(error) = crate::startup::set_enabled(enabled) {
+            mutate(|state| {
+                state.starts_with_windows = !enabled;
+                state.settings_notice = Some(Notice::new(Severity::Warning, error));
+            });
+        }
+    });
 }
 
 pub fn set_notify_reminders(enabled: bool) {
@@ -3405,6 +3474,10 @@ fn open_prefilled(draft: Option<Draft>) {
     });
 }
 
+pub fn set_settings_error(error: String) {
+    mutate(|state| state.settings_notice = Some(Notice::new(Severity::Error, error)));
+}
+
 /// Un borrador que solo contiene la firma no merece preguntar antes de reemplazarlo.
 fn has_user_content(state: &AppState) -> bool {
     let draft = &state.compose.draft;
@@ -4197,7 +4270,10 @@ pub fn set_page(page: AppPage) {
         trim_editor_text(state);
     });
     match page {
-        AppPage::Settings => refresh_cache_summary(),
+        AppPage::Settings => {
+            refresh_cache_summary();
+            check_startup();
+        }
         AppPage::Calendar | AppPage::Tasks | AppPage::Contacts => {
             if page == AppPage::Calendar {
                 load_calendar();
@@ -5540,9 +5616,10 @@ pub fn open_link_from(key: &str, uri: &str, label: &str) {
 
 fn open_link_with_label(uri: &str, label: &str) {
     let lower = uri.to_ascii_lowercase();
-    if let Some(address) = lower.starts_with("mailto:").then(|| &uri["mailto:".len()..]) {
-        let to = address.split('?').next().unwrap_or_default().to_string();
-        start_compose_to(to);
+    if lower.starts_with("mailto:") {
+        if let Some(mailto) = crate::activation::parse_mailto(uri) {
+            compose_mailto(mailto);
+        }
     } else if let Ok(address) = uri.parse::<ureq::http::Uri>()
         && matches!(address.scheme_str(), Some("http" | "https"))
         && address.host().is_some()
@@ -5558,16 +5635,28 @@ fn open_link_with_label(uri: &str, label: &str) {
     }
 }
 
-fn start_compose_to(to: String) {
+/// Correo nuevo con lo que trae un enlace. Si ya habia uno a medias, pregunta antes.
+pub fn compose_mailto(mailto: crate::activation::Mailto) {
     let draft = read(|state| {
         let signature = state.settings.signature_for(&state.selected_account_id);
         Draft {
             from_account_id: state.selected_account_id.clone(),
-            to: to.clone(),
-            body: format!("\n\n{}", signature.body.trim_end()),
-            body_html: services::new_message_html(&signature),
+            to: mailto.to.clone(),
+            cc: mailto.cc.clone(),
+            bcc: mailto.bcc.clone(),
+            subject: mailto.subject.clone(),
+            body: format!("{}\n\n{}", mailto.body.trim_end(), signature.body.trim_end()),
+            body_html: if mailto.body.trim().is_empty() {
+                services::new_message_html(&signature)
+            } else {
+                format!("{}{}", crate::html::text_to_editable(mailto.body.trim_end()), services::new_message_html(&signature))
+            },
             ..Draft::default()
         }
+    });
+    mutate(|state| {
+        state.page = AppPage::Mail;
+        state.external_mail = None;
     });
     open_prefilled(Some(draft));
 }

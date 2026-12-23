@@ -19,7 +19,12 @@ van en hilos propios, de modo que la ventana no se bloquea nunca.
 - `calendar_views.rs`: vista de Calendario (columna lateral, día, semana, mes, año y detalle).
 - `pim_views.rs`: vistas de Tareas y Contactos.
 - `quick_add.rs`: alta rápida en lenguaje natural (español e inglés), sin efectos y determinista.
-- `store/event_edit.rs` y `event_views.rs`: editar, mover y borrar eventos, y contestar invitaciones desde el calendario y el correo.
+- `calendar_drag.rs`: arrastrar citas. La sombra se pinta en una capa propia, para no redibujar el calendario en cada paso.
+- `connectors/ical/import.rs` y `store/ics.rs`: importar archivos `.ics`, siempre sin invitados.
+- `tray.rs` y `startup.rs`: icono junto al reloj, cierre a segundo plano e inicio con Windows.
+- `activation.rs`: enlaces `mailto:` y archivos `.eml`. Si ya hay una copia abierta, se le pasan con `WM_COPYDATA`. Nunca envía ni adjunta.
+- `store/rules.rs` y `store/rule_words.rs`: reglas del correo, su vista previa y su lectura desde una frase, sin IA.
+- `store/event_edit.rs` y `event_views.rs`: editar, mover y borrar eventos, invitados, y contestar invitaciones desde el calendario y el correo.
 - `connectors/ical/edit.rs`: cambios sobre un iCalendar existente, línea a línea, sin perder lo que no se entiende.
 - `store/calendar.rs`: carga de calendarios de todas las cuentas, calendarios visibles, conjuntos y alta rápida.
 - `native.rs`: las pocas llamadas a WinUI que Reactor no publica.
@@ -213,13 +218,13 @@ en `127.0.0.1`. `FLUENT_MAIL_DATA_DIR` redirige los datos a otra carpeta.
 | Conversaciones | Agrupación local y consulta remota en Graph, Gmail e IMAP | Ampliar la búsqueda de referencias en hilos IMAP largos |
 | Adjuntos | Arrastrar y soltar, pegar imágenes, guardar y previsualizar. Graph sube los grandes por partes | Verificar límites de cada proveedor y de los buzones compartidos |
 | Cuentas | OAuth de Google y Microsoft con identificadores de la app, ajustes conocidos e IMAP manual | Autodescubrimiento para dominios privados |
-| Notificaciones | Notificaciones nativas y contador en la barra de tareas | Acciones rápidas y opción de seguir activo al cerrar la ventana |
+| Notificaciones | Notificaciones nativas con botones, contador en la barra de tareas y aviso con la ventana cerrada | Botones de los avisos con la app cerrada del todo |
 | Posponer y programar | Recordatorios de tareas vinculadas al correo | Posponer correos, envío programado y deshacer envío |
-| Reglas | Clasificación local, preferencias, correcciones y vistas personalizadas | Reglas que muevan, marquen o archiven mensajes |
+| Reglas | Clasificación local, preferencias, correcciones y vistas personalizadas. Reglas que mueven, marcan o archivan, escritas con palabras y con vista previa | Reglas en el servidor y condiciones por adjuntos o destinatario |
 | Privacidad | Imágenes remotas bloqueadas por defecto, texto seguro y aviso al abrir enlaces sospechosos | Validación en WebView2 con una colección de mensajes reales |
 | Contactos | Listas y autocompletado con cuentas compatibles | CardDAV, edición local y detección de duplicados |
-| Calendario | Día, semana, mes y año; varios calendarios con color; conjuntos; lista de próximos; detalle con asistentes y videollamada; alta rápida en lenguaje natural que crea eventos y tareas; editar, mover y borrar eventos; responder invitaciones; recordatorios | Mover arrastrando, cambiar invitados, importar ICS, zonas horarias por evento y viaje |
-| Windows 11 | Ventanas independientes y atajos | Registro como cliente predeterminado, asociación EML y menú Compartir |
+| Calendario | Día, semana, mes y año; varios calendarios con color; conjuntos; lista de próximos; detalle con asistentes y videollamada; alta rápida en lenguaje natural que crea eventos y tareas; editar, mover (también arrastrando) y borrar eventos; invitados; importar ICS; responder invitaciones; recordatorios | Zonas horarias por evento y viaje |
+| Windows 11 | Ventanas independientes, atajos, icono junto al reloj, inicio con Windows, enlaces `mailto:` y archivos EML | Menú Compartir |
 | Migración | Lectura local y exportación EML, copia JSON de ajustes | Importar EML/MBOX al buzón, restaurar copias y migrar perfiles |
 
 El objetivo de 100.000 cabeceras se comprueba sobre datos sintéticos con

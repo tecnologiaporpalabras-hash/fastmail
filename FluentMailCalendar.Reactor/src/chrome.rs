@@ -982,10 +982,7 @@ fn backstage(state: &AppState) -> Element {
         }),
         divider().margin(Thickness::xy(12.0, 8.0)),
         tool(icons::SETTING, "Opciones").wide().on_click(|| store::set_page(AppPage::Settings)),
-        tool(icons::CLOSE, "Salir").wide().on_click(|| {
-            crate::popout::close_all();
-            notify::close_main_window();
-        }),
+        tool(icons::CLOSE, "Salir").wide().on_click(crate::tray::quit),
     ))
     .spacing(2.0)
     .padding(Thickness::xy(8.0, 12.0));
@@ -1138,7 +1135,14 @@ pub fn news_card() -> Element {
     card(vstack((text_block("Novedades").semibold(), text_block(NEWS_TEXT).foreground(ThemeRef::SecondaryText).wrap())).spacing(6.0)).into()
 }
 
-const NEWS_TEXT: &str = "0.2.51\n\
+const NEWS_TEXT: &str = "0.2.55\n\
+· Al cerrar la ventana, Pulse Mail sigue activo junto al reloj y te avisa del correo nuevo. Desde su icono puedes abrirlo, escribir, sincronizar o salir. Se cambia en Configuración › General, donde también puedes hacer que se inicie con Windows.\n\
+· Mueve citas arrastrándolas en las vistas de día, semana y mes, con Deshacer. Si hay invitados, pregunta antes de avisarles.\n\
+· Añade o quita invitados al editar un evento.\n\
+· Importa archivos .ics desde el calendario: ves lo que traen antes de copiarlo, sin avisar a nadie y sin repetir lo que ya está.\n\
+· Escribe las reglas con tus palabras («mueve las facturas de Endesa a la carpeta Luz») y mira a qué correos afectan antes de activarlas.\n\
+· Pulse Mail puede ser tu app de correo predeterminada: abre los enlaces de correo de cualquier web y los archivos .eml.\n\n\
+0.2.51\n\
 · El aviso de un correo nuevo tiene botones para archivarlo o marcarlo como leído sin abrir la ventana.\n\
 · Las invitaciones tienen su propio aviso, con la fecha y el lugar, y se contestan ahí mismo. Pulse Mail tiene que estar abierto.\n\n\
 0.2.50\n\

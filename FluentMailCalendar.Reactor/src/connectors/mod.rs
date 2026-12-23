@@ -599,10 +599,19 @@ fn writable_calendar(account: &MailAccount) -> Result<Backend, String> {
 }
 
 /// Cambia un evento, o la serie a la que pertenece.
-pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<(), String> {
+/// Copia una cita de un archivo `.ics`, sin invitados.
+pub fn import_event(account: &MailAccount, calendar_id: &str, item: &ical::import::ImportedEvent) -> Result<(), String> {
+    if calendar_backend(account) == Some(Backend::CalDav) {
+        return caldav::import_event(account, calendar_id, &item.source);
+    }
+    item.events.iter().try_for_each(|event| create_event(account, calendar_id, event))
+}
+
+/// `Ok` lleva un aviso si los invitados no se van a enterar.
+pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<Option<String>, String> {
     match writable_calendar(account)? {
-        Backend::Microsoft => explain(account, graph::update_event(account, event, change, scope)),
-        Backend::Google => explain(account, gmail::update_event(account, event, change, scope)),
+        Backend::Microsoft => explain(account, graph::update_event(account, event, change, scope)).map(|()| None),
+        Backend::Google => explain(account, gmail::update_event(account, event, change, scope)).map(|()| None),
         _ => caldav::update_event(account, event, change, scope),
     }
 }
@@ -671,6 +680,98 @@ fn mail_event_reply(account: &MailAccount, source: &str, organizer: &str, title:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Crea, cambia y borra citas sin invitados en el calendario de la primera cuenta que lo permita:
+    /// `cargo test -- --ignored live_calendar --nocapture`. Borra lo que crea aunque algo falle.
+    #[test]
+    #[ignore]
+    fn live_calendar_events_can_be_changed() {
+        use crate::model::EventTimes;
+        use crate::quick_add::{Frequency, Recurrence};
+        let settings = crate::storage::load_user_settings();
+        let first = chrono::Local::now().date_naive() + chrono::Duration::days(45);
+        let title = format!("Prueba de Pulse Mail {}", chrono::Local::now().timestamp());
+        let found = settings.accounts.iter().enumerate().filter(|(_, account)| supports_calendar(account)).find_map(|(index, account)| {
+            match writable_calendar(account).and_then(|_| calendar_range(account, first, first)) {
+                Ok((calendars, _)) => calendars
+                    .into_iter()
+                    .find(|calendar| calendar.can_edit && calendar.is_default)
+                    .map(|calendar| (index, account.clone(), calendar)),
+                Err(error) => {
+                    println!("cuenta {}: {error}", index + 1);
+                    None
+                }
+            }
+        });
+        let (index, account, calendar) = found.expect("ninguna cuenta permite escribir en su calendario");
+        println!("cuenta {}: {:?}", index + 1, account.provider);
+        let ours = || -> Vec<CalendarEvent> {
+            let (_, events) = calendar_range(&account, first, first + chrono::Duration::days(10)).expect("lectura");
+            let mut events: Vec<_> = events.into_iter().filter(|event| event.title.starts_with(&title)).collect();
+            events.sort_by_key(|event| event.start_epoch);
+            events
+        };
+        let wait = |what: &str, done: &dyn Fn(&[CalendarEvent]) -> bool| {
+            let mut last = Vec::new();
+            for _ in 0..8 {
+                last = ours();
+                if done(&last) {
+                    println!("ok: {what}");
+                    return last;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            panic!("no se ha visto: {what}; quedan {}", last.len());
+        };
+        let at = |day: i64, hour: u32| (first + chrono::Duration::days(day)).and_hms_opt(hour, 0, 0).expect("hora");
+        let new = |recurrence| NewEvent {
+            title: title.clone(),
+            start: at(0, 10),
+            end: at(0, 11),
+            all_day: false,
+            location: "Sala 1".into(),
+            notes: "Notas; de prueba".into(),
+            recurrence,
+        };
+        let steps = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            create_event(&account, &calendar.id, &new(None)).expect("crear");
+            let event = wait("cita creada", &|events| events.len() == 1).remove(0);
+            assert!(event.can_edit && event.attendees.is_empty());
+            let times = EventTimes { start: at(1, 16), end: at(1, 18), all_day: false };
+            let change = EventChange { title: Some(format!("{title} cambiada; ñ")), location: Some("Sala 2".into()), times: Some(times), guests: None };
+            update_event(&account, &event, &change, EventScope::One).expect("cambiar");
+            let expected = at(1, 16).and_local_timezone(chrono::Local).earliest().expect("hora").timestamp();
+            let event = wait("cita cambiada y movida", &|events| {
+                matches!(events, [event] if event.title.ends_with("cambiada; ñ") && event.location == "Sala 2"
+                    && event.start_epoch == Some(expected) && event.end_epoch == Some(expected + 7200))
+            })
+            .remove(0);
+            delete_event(&account, &event, EventScope::One).expect("borrar");
+            wait("cita borrada", &|events| events.is_empty());
+
+            let daily = Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                weekdays: Vec::new(),
+                until: Some(first + chrono::Duration::days(2)),
+            };
+            create_event(&account, &calendar.id, &new(Some(daily))).expect("crear serie");
+            let series = wait("serie de tres citas", &|events| events.len() == 3);
+            delete_event(&account, &series[1], EventScope::One).expect("borrar una");
+            let series = wait("borrada solo una cita de la serie", &|events| events.len() == 2);
+            let change = EventChange { title: Some(format!("{title} serie")), ..EventChange::default() };
+            update_event(&account, &series[0], &change, EventScope::Series).expect("cambiar serie");
+            let series = wait("serie renombrada", &|events| events.len() == 2 && events.iter().all(|event| event.title.ends_with(" serie")));
+            delete_event(&account, &series[0], EventScope::Series).expect("borrar serie");
+            wait("serie borrada", &|events| events.is_empty());
+        }));
+        for event in ours() {
+            let scope = if event.recurring { EventScope::Series } else { EventScope::One };
+            println!("limpieza: {:?}", delete_event(&account, &event, scope));
+        }
+        assert!(ours().is_empty(), "han quedado citas de prueba");
+        steps.expect("algún paso ha fallado");
+    }
 
     #[test]
     fn folders_sort_by_role_then_name() {

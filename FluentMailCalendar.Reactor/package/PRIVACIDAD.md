@@ -1,6 +1,6 @@
 # Política de privacidad de Pulse Mail
 
-Última actualización: 21 de diciembre de 2026
+Última actualización: 23 de diciembre de 2026
 
 Pulse Mail es una aplicación de correo, calendario, tareas y contactos para Windows. Esta política
 explica qué datos usa, dónde los guarda y a quién los envía.
@@ -36,8 +36,13 @@ datos de Windows (DPAPI), de forma que solo tu usuario de Windows puede descifra
 La clasificación de la bandeja, el aviso de estafas, el resumen de correo y el briefing diario se
 calculan en tu equipo con reglas propias de la aplicación, sin enviar nada a nadie. También se buscan
 así los códigos de verificación y las invitaciones del correo nuevo, para que puedas copiarlos o
-contestarlas desde el aviso; para ello se descarga el mensaje al llegar. Si ocurre un
+contestarlas desde el aviso; para ello se descarga el mensaje al llegar. Las reglas que escribes con
+tus palabras se entienden igual, en tu equipo. Si ocurre un
 error, la aplicación lo anota en un archivo de registro de la misma carpeta, que no se envía.
+
+Al cerrar la ventana, la aplicación sigue activa junto al reloj para recibir el correo nuevo. Puedes
+salir desde su icono o desactivarlo en Configuración › General. Solo se inicia con Windows si lo
+activas ahí.
 
 ## Con quién se conecta
 

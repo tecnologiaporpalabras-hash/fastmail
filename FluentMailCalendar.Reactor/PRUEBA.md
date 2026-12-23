@@ -200,6 +200,16 @@ Contactos:
 - [ ] El de una invitación muestra la fecha, y **Aceptar**, **Quizá** o **Rechazar** le llega a quien organiza.
 - [ ] Pulsar el aviso, y no un botón, abre Pulse Mail.
 
+## 3 ter ter. Novedades de la 0.2.55
+
+- [ ] Al cerrar la ventana, el icono sigue junto al reloj y la primera vez un aviso lo explica. El clic derecho muestra **Abrir**, **Correo nuevo**, **Sincronizar** y **Salir**.
+- [ ] Con **Iniciar con Windows**, tras reiniciar aparece el icono y no la ventana.
+- [ ] Arrastrar una cita en semana y en mes la deja donde marca la sombra. **Deshacer** la devuelve. Con invitados pregunta antes.
+- [ ] Al añadir un invitado, le llega la invitación; al quitarlo, la anulación.
+- [ ] Un `.ics` importado dos veces no repite citas.
+- [ ] En Configuración › Reglas, «archiva los correos de…» rellena el formulario y enseña los correos que coinciden.
+- [ ] En la app instalada, **Elegir en Windows** abre la Configuración. Después, un enlace de correo de una web y un `.eml` se abren en Pulse Mail, también con la ventana cerrada.
+
 ## 3 quater. Publicar en la Microsoft Store
 
 La guía completa, con los textos de la ficha y las notas de certificación, está en `package\STORE.md`.

@@ -9,6 +9,14 @@ use crate::model::{CalendarEvent, CalendarInfo, CalendarSet, MailAccount, NewEve
 use crate::planner::{self, CalendarMode};
 use crate::quick_add::{self, EntryKind, QuickEntry};
 
+/// Resultado de mover o importar, encima del calendario.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Banner {
+    pub notice: Notice,
+    /// El movimiento que lo dejaria como estaba.
+    pub undo: Option<super::event_edit::Move>,
+}
+
 /// Lo nuevo del calendario. El resto (vista, dia, eventos) sigue en `AppState`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CalendarUi {
@@ -28,6 +36,11 @@ pub struct CalendarUi {
     pub editor: Option<super::event_edit::EventEditor>,
     /// Evento por el que se pregunta antes de borrarlo.
     pub confirm_delete: Option<CalendarEvent>,
+    /// Cita con invitados que se acaba de arrastrar: se pregunta antes de avisarles.
+    pub confirm_move: Option<super::event_edit::Move>,
+    pub banner: Option<Banner>,
+    /// Archivo `.ics` leido, a falta de confirmar.
+    pub import: Option<super::ics::IcsImport>,
     /// Se esta borrando un evento o contestando una invitacion.
     pub working: bool,
     /// Resultado de lo ultimo que se hizo con el evento elegido.
@@ -497,6 +510,7 @@ pub fn submit_quick_add() {
                 end,
                 all_day: entry.all_day(),
                 location: entry.location.clone(),
+                notes: String::new(),
                 recurrence: entry.recurrence.clone(),
             };
             spawn("quick-event", move || {

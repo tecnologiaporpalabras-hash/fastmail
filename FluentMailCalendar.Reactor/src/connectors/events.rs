@@ -156,6 +156,7 @@ mod tests {
             end: day.and_hms_opt(10, 0, 0).expect("hora"),
             all_day: false,
             location: String::new(),
+            notes: String::new(),
             recurrence: None,
         };
         let mut rule = Recurrence {

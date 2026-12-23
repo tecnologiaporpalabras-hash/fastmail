@@ -124,7 +124,10 @@ Copia esto en «Notas para la certificación» del envío:
 > with the Windows App SDK (WinUI 3) and packaged as MSIX with the Desktop Bridge. It needs it to
 > open the system browser for OAuth sign-in, receive the OAuth redirect on a loopback address
 > (http://localhost), keep IMAP/SMTP connections open and render HTML email with WebView2. It does
-> not install drivers, services or startup tasks.
+> not install drivers or services. It declares one startup task, disabled by default, that the user can
+> turn on in Settings. After closing the window, the app stays in the notification area to receive mail;
+> this is explained the first time and can be turned off in Settings. It also registers for mailto links
+> and .eml files.
 
 Cuando pide justificar `runFullTrust` en el formulario de capacidades restringidas, basta el
 segundo párrafo.

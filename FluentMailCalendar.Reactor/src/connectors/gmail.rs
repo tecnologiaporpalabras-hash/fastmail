@@ -204,8 +204,7 @@ fn calendar_client(account: &MailAccount) -> Result<Client, String> {
 }
 
 pub fn update_event(account: &MailAccount, event: &CalendarEvent, change: &EventChange, scope: EventScope) -> Result<(), String> {
-    let body = change_json(change, events::local_zone());
-    calendar_client(account)?.change("PATCH", &event_path(event, scope), Some(&body)).map(drop)
+    calendar_client(account)?.update_event(event, change, scope, events::local_zone())
 }
 
 pub fn delete_event(account: &MailAccount, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
@@ -379,6 +378,9 @@ fn new_event_json(event: &NewEvent, zone: chrono_tz::Tz) -> Value {
     let mut body = json!({"summary": event.title, "start": moment(event.start), "end": moment(event.end)});
     if !event.location.trim().is_empty() {
         body["location"] = json!(event.location.trim());
+    }
+    if !event.notes.trim().is_empty() {
+        body["description"] = json!(event.notes.trim());
     }
     if let Some(rule) = &event.recurrence {
         body["recurrence"] = json!([format!("RRULE:{}", events::recurrence_rule(rule, event, zone))]);
@@ -674,6 +676,30 @@ impl Client {
 
     fn create_event(&self, calendar_id: &str, event: &NewEvent, zone: chrono_tz::Tz) -> Result<(), String> {
         self.post(&format!("/calendars/{}/events", encode(calendar_id)), &new_event_json(event, zone)).map(drop)
+    }
+
+    fn update_event(&self, event: &CalendarEvent, change: &EventChange, scope: EventScope, zone: chrono_tz::Tz) -> Result<(), String> {
+        let path = event_path(event, scope);
+        let mut body = change_json(change, zone);
+        if let Some(guests) = &change.guests {
+            // La lista se manda entera: los que siguen, tal como estan alli, con su respuesta.
+            let current = self.get(path.split('?').next().unwrap_or(&path))?;
+            let known = |email: &str| {
+                let mut people = current["attendees"].as_array().into_iter().flatten();
+                people.find(|item| item["email"].as_str().is_some_and(|found| found.eq_ignore_ascii_case(email))).cloned()
+            };
+            body["attendees"] = guests
+                .iter()
+                .map(|guest| {
+                    let email = guest.email.trim();
+                    known(email).unwrap_or_else(|| match guest.name.trim() {
+                        "" => json!({"email": email}),
+                        name => json!({"email": email, "displayName": name}),
+                    })
+                })
+                .collect();
+        }
+        self.change("PATCH", &path, Some(&body)).map(drop)
     }
 
     fn delete_event(&self, event: &CalendarEvent, scope: EventScope) -> Result<(), String> {
@@ -1340,6 +1366,16 @@ mod tests {
         assert_eq!(event_path(&mine, EventScope::Series), "/calendars/ana%40x.com/events/e2?sendUpdates=all");
         assert_eq!(client.delete_event(&mine, EventScope::One), Ok(()));
 
+        // Los invitados que siguen van como estaban; los que faltan en la lista se quitan.
+        let guests = ["ANA+citas@x.com", "nueva@x.com"].map(|email| EventAttendee { email: email.into(), ..EventAttendee::default() });
+        let change = EventChange { guests: Some(guests.to_vec()), ..EventChange::default() };
+        client.update_event(&mine, &change, EventScope::One, chrono_tz::Tz::UTC).expect("invitados");
+        let sent = log.lock().expect("log").pop().expect("cambio");
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent.body).expect("json"),
+            json!({"attendees": [{"email": "ana+citas@x.com", "self": true}, {"email": "nueva@x.com"}]})
+        );
+
         client.answer_invitation("u@x", EventResponse::Accept).expect("respuesta");
         assert!(client.answer_invitation("otra", EventResponse::Accept).unwrap_err().contains("Google Calendar"));
         let log = log.lock().expect("log");
@@ -1361,6 +1397,7 @@ mod tests {
             end: day.and_hms_opt(10, 0, 0).expect("hora"),
             all_day: false,
             location: "Bilbao".into(),
+            notes: String::new(),
             recurrence: Some(Recurrence { frequency: Frequency::Weekly, interval: 1, weekdays: Vec::new(), until: None }),
         };
         let sent = bodies_after(|client| client.create_event("ana@gmail.com", &event, chrono_tz::Tz::Europe__Madrid).expect("crear"));

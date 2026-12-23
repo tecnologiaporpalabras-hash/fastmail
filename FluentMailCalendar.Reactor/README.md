@@ -41,6 +41,11 @@ de Windows; sin esa opción se olvidan al cerrar la app.
   cambiar el estado de lectura, archivar, mover y enviar mensajes a la papelera. Los cambios se
   guardan en la cola y se sincronizan al volver al modo conectado. En **Movimientos pendientes**
   puedes consultar el estado de cada orden y quitarla mientras está en cola o por revisar.
+- Al cerrar la ventana sigue activo junto al reloj, con el visor de correos cerrado para gastar menos memoria. Su icono abre la
+  app, escribe un correo, sincroniza o sale. En **Configuración › General** se desactiva y se elige si se inicia con Windows.
+- **Reglas** por remitente (dirección, dominio o nombre) y asunto para mover, archivar, borrar o marcar como leído. Se escriben con
+  tus palabras («mueve las facturas de Endesa a la carpeta Luz»), se entienden en el equipo y enseñan a qué correos afectan antes de activarse.
+- **App de correo predeterminada** (versión de la Store): los enlaces `mailto:` rellenan un correo nuevo y los `.eml` se abren en el lector.
 - Comprueba el correo cada cinco minutos y al volver de una suspensión detectada. IMAP usa IDLE
   cuando el servidor lo admite, y Microsoft Graph usa delta para las carpetas sincronizadas.
 - **Calendario** de día, semana, mes y año con los calendarios de Microsoft 365, Google y CalDAV,
@@ -48,9 +53,11 @@ de Windows; sin esa opción se olvidan al cerrar la app.
   tiene un mini mes con puntos por calendario, la lista de próximos agrupada por día y las casillas para
   ver u ocultar cada calendario. Los **conjuntos** guardan qué calendarios se ven («Trabajo», «Casa»...)
   y se aplican con un clic. Las tareas con fecha aparecen junto a los eventos.
-- **Editar eventos y contestar invitaciones:** en el detalle de un evento, **Editar** cambia título, lugar, día y hora, y
+- **Editar eventos y contestar invitaciones:** en el detalle de un evento, **Editar** cambia título, lugar, día, hora e invitados, y
   **Borrar** pregunta antes (en una serie, solo esa cita o todas). Las invitaciones se aceptan, se dejan en «quizá» o se
   rechazan desde el calendario o desde el propio correo. El aviso a los demás lo manda el calendario o, si no sabe, Pulse Mail por correo.
+- **Arrastrar citas** en las vistas de día, semana y mes. En una serie se mueve solo esa. Si hay invitados, pregunta antes de avisarles; si no, se puede deshacer.
+- **Importar `.ics`:** enseña lo que trae el archivo y lo copia al calendario que elijas, sin invitados y sin repetir lo que ya está.
 - **Calendario y tareas, donde quieras:** cada cuenta elige en Configuración › Cuentas si usa los de su proveedor,
   un servidor CalDAV (iCloud, Fastmail, Yahoo, GMX, Zoho, Nextcloud o el tuyo) o, para las tareas, este equipo.
   Una cuenta de Microsoft puede, por ejemplo, guardar sus tareas en Nextcloud.
@@ -104,8 +111,10 @@ de Windows; sin esa opción se olvidan al cerrar la app.
 - Microsoft no ofrece CalDAV, y Google solo el calendario: para usar CalDAV con esas cuentas hace falta otro
   servidor. Apple tampoco da Recordatorios por CalDAV. Los servidores que solo admiten Digest no funcionan.
 - Los contactos se sincronizan solo con Microsoft y Google.
-- El alta rápida no invita a nadie (el proveedor enviaría las invitaciones por correo), y al editar un evento no se cambian sus invitados ni sus notas.
+- El alta rápida no invita a nadie (el proveedor enviaría las invitaciones por correo), y al editar un evento no se cambian sus notas.
 - De una serie entera se cambian el título y el lugar; la fecha y la hora, cita a cita. Al contestar a una serie, la respuesta vale para todas sus citas.
+- Al importar un `.ics` en Microsoft o Google, una serie con una repetición poco común («el primer lunes de cada mes») se copia como citas sueltas del próximo año. En CalDAV se conserva entera.
+- Hay servidores CalDAV que no avisan a los invitados: Pulse Mail lo dice al guardar.
 - Una invitación de Microsoft descargada antes de la versión que las muestra no enseña los botones en el correo; se puede contestar desde el calendario.
 
 ## Compilar y ejecutar
